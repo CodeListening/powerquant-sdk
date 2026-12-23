@@ -64,11 +64,12 @@ schema 校验消费方：Python SDK 测试（`python/` pytest 读本目录校验
 **不需订阅**该 topic。
 
 - `channel_stopped` → 策略进入静默：仅回心跳（服务端 `Rsp{req_id:"-",cmd:"ping"}`
-  与 WS 保活照常），停下单与交易查询（本地快速失败 `InconsistentStateError`），
+  与 WS 保活照常），停下单与交易查询（本地快速失败，沿用卡 D 专用码
+  `trading_session_offline`：下单 `PlaceOrderError` / 查询 `CommandError`），
   保留内部状态、不抛错不退出。
 - `channel_resumed` → 按现行 resync 惯例校准（accounts / positions / orders 三路
-  REST 快照，reason=`channel_resumed`）；校准完成前下单沿用一致性守卫快速失败，
-  校准成功自动恢复交易，失败保持不一致态。
+  REST 快照，reason=`channel_resumed`）；校准完成前沿用同一 `trading_session_offline`
+  快速失败，校准成功自动恢复交易，失败保持静默/不一致态待下次 resumed。
 
 ## 版本政策
 

@@ -358,8 +358,10 @@ class PQClient:
                 self.silent = True
                 self._set_consistent(False)
             elif code == "channel_resumed":
-                self.silent = False
+                # 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
                 await self.resync(reason="channel_resumed")
+                if self.consistent:
+                    self.silent = False
             return
         # seq 单调推进（session 基线；乱序/回退以 max 防回退）
         if ev.seq > self.last_seq:
@@ -474,8 +476,6 @@ class PQClient:
         return snapshot
 
     def _set_consistent(self, value: bool) -> None:
-        if self.silent:
-            value = False
         if self.consistent != value:
             self.consistent = value
             log.debug("一致性态：%s", value)
@@ -542,14 +542,18 @@ class PQClient:
         finally:
             self._inflight.discard(task)
 
-    def _check_silent(self) -> None:
-        if self.silent:
-            raise InconsistentStateError("交易会话不可用（静默中）——停止下单与交易查询")
+    def _check_silent(self, cmd: str | None = None) -> None:
+        if not self.silent:
+            return
+        msg = "交易会话不可用（静默/校准中）——停止下单与交易查询"
+        if cmd == "place_order":
+            raise PlaceOrderError("trading_session_offline", msg)
+        raise CommandError("trading_session_offline", msg, cmd=cmd)
 
     async def _rest_cmd(
         self, cmd: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        self._check_silent()
+        self._check_silent(cmd)
         params = params or {}
         req = Req(cmd=cmd, params=params)
         body = {"v": req.v, "req_id": req.req_id, "cmd": cmd, "params": params}
@@ -659,6 +663,7 @@ class PQClient:
           :class:`UnknownOutcome`（**不自动补发**；持同一键显式重试安全）。
         - 同键重试时 overrides 不生效（服务端去重返回原单），改价须换 client_order_id。
         """
+        self._check_silent("place_order")
         if not self.consistent:
             raise InconsistentStateError(
                 "事件流未一致（缺口补发/重同步未完成）——状态一致前禁止下单"

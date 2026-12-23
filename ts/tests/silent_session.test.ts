@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { PQClient, type PQClientOptions } from "../src/client.js";
-import { InconsistentStateError, type Json } from "../src/errors.js";
+import { CommandError, PlaceOrderError, type Json } from "../src/errors.js";
 import { FakeWS, fakeFetch, okRsp, snapshotRsp, type FetchCall } from "../fixtures/helpers.js";
 
 const ORDER = { account: "a", inst: "au2612.SHFE", direction: "buy", price: 300, volume: 1 };
@@ -79,8 +79,14 @@ test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复�
   assert.equal(ws.lastReq().cmd, "ping");
 
   const before = calls.length;
-  await assert.rejects(() => client.placeOrder(ORDER), InconsistentStateError);
-  await assert.rejects(() => client.getOrders(), InconsistentStateError);
+  await assert.rejects(
+    () => client.placeOrder(ORDER),
+    (e: unknown) => e instanceof PlaceOrderError && e.code === "trading_session_offline",
+  );
+  await assert.rejects(
+    () => client.getOrders(),
+    (e: unknown) => e instanceof CommandError && e.code === "trading_session_offline",
+  );
   assert.equal(calls.length, before, "静默期间不发下单/交易查询");
 
   ws.emit(channelFrame("channel_resumed"));

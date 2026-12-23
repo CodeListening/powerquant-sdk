@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 
-from powerquant import InconsistentStateError, Strategy
+from powerquant import CommandError, PlaceOrderError, Strategy
 
 from mock_server import DEFAULT_TEST_TOKEN, MockPQServer
 
@@ -62,7 +62,7 @@ async def test_stopped_is_silent_heartbeat_only_and_resumed_recovers() -> None:
             server.ws_url, rest_base=server.rest_url, token=DEFAULT_TEST_TOKEN
         )
         await wait_until(lambda: s.client is not None and s.consistent)
-        assert started == [True]
+        await wait_until(lambda: started == [True])
 
         await server.push_event(_channel_frame("channel_stopped"))
         await wait_until(lambda: s.client is not None and s.client.silent)
@@ -76,12 +76,14 @@ async def test_stopped_is_silent_heartbeat_only_and_resumed_recovers() -> None:
         assert len(server.ws_handshakes) == 1
 
         before = len(server.rest_requests)
-        with pytest.raises(InconsistentStateError):
+        with pytest.raises(PlaceOrderError) as ei:
             await s.place_order(
                 account="acct1", inst="rb2705.SHFE", direction="buy", price=3200.0, volume=1
             )
-        with pytest.raises(InconsistentStateError):
+        assert ei.value.code == "trading_session_offline"
+        with pytest.raises(CommandError) as eq:
             await s.client.get_orders()  # type: ignore[union-attr]
+        assert eq.value.code == "trading_session_offline"
         assert len(server.rest_requests) == before, "静默期间不发下单/交易查询"
 
         await server.push_event(_channel_frame("channel_resumed"))
@@ -138,13 +140,14 @@ async def test_resumed_calibration_failure_keeps_trading_blocked() -> None:
         ]
         await server.push_event(_channel_frame("channel_resumed"))
         await wait_until(lambda: any(r.get("failed") == ["orders"] for r in snapshots))
-        assert not s.consistent
-        with pytest.raises(InconsistentStateError):
+        assert s.client.silent and not s.consistent  # type: ignore[union-attr]
+        with pytest.raises(PlaceOrderError) as ei:
             await s.place_order(
                 account="acct1", inst="rb2705.SHFE", direction="buy", price=3200.0, volume=1
             )
+        assert ei.value.code == "trading_session_offline"
         await server.push_event(_channel_frame("channel_resumed"))
-        await wait_until(lambda: s.consistent)
+        await wait_until(lambda: not s.client.silent and s.consistent)  # type: ignore[union-attr]
         assert (
             await s.place_order(
                 account="acct1", inst="rb2705.SHFE", direction="buy", price=3200.0, volume=1

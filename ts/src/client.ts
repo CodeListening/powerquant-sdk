@@ -356,8 +356,10 @@ export class PQClient {
         this._silent = true;
         this._setConsistent(false);
       } else if (code === "channel_resumed") {
-        this._silent = false;
-        void this.resync("channel_resumed");
+        // 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
+        void this.resync("channel_resumed").then(() => {
+          if (this._consistent) this._silent = false;
+        });
       }
       return;
     }
@@ -441,10 +443,11 @@ export class PQClient {
 
   // ------------------------------------------------------------ REST 面
 
-  private _checkSilent(): void {
-    if (this._silent) {
-      throw new InconsistentStateError("交易会话不可用（静默中）——停止下单与交易查询");
-    }
+  private _checkSilent(cmd?: string): void {
+    if (!this._silent) return;
+    const msg = "交易会话不可用（静默/校准中）——停止下单与交易查询";
+    if (cmd === "place_order") throw new PlaceOrderError("trading_session_offline", msg);
+    throw new CommandError("trading_session_offline", msg, cmd ?? "rest");
   }
 
   async restGet(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
@@ -463,7 +466,7 @@ export class PQClient {
   }
 
   async restCmd(cmd: string, params: Json): Promise<Json> {
-    this._checkSilent();
+    this._checkSilent(cmd);
     const body = JSON.stringify({ v: ENVELOPE_VERSION, req_id: newReqId(), cmd, params });
     return this._requestHttp(new URL("/api/v1/cmd", `${this.baseUrl}/`).toString(), {
       method: "POST",
@@ -552,7 +555,6 @@ export class PQClient {
   }
 
   private _setConsistent(value: boolean): void {
-    if (this._silent) value = false;
     this._consistent = value;
     for (const fn of this._stateHandlers) safeCall(fn, value);
   }
@@ -566,6 +568,7 @@ export class PQClient {
    * 不进分歧对账；按提示自动登录或 account_connect 后同键重试）。
    */
   async placeOrder(p: PlaceOrderParams): Promise<PlaceReceipt> {
+    this._checkSilent("place_order");
     if (!this._consistent) {
       throw new InconsistentStateError("事件流未一致（缺口补发/重同步未完成）——状态一致前禁止下单");
     }
