@@ -59,6 +59,7 @@ ERROR_CODES: tuple[str, ...] = (
     "confirmation_required",
     "rate_limited",
     "account_invalid",
+    "trading_session_offline",
     "unauthorized",
     "forbidden",
 )

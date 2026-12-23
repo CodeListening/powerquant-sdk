@@ -9,7 +9,7 @@ export class PQError extends Error {
   }
 }
 
-/** 通用命令失败（信封 ok=false；code/message 原样透出）。 */
+/** 通用命令失败（信封 ok=false；code/message 原样透出；code 含 malformed/forbidden/trading_session_offline 等）。 */
 export class CommandError extends PQError {
   readonly code: string;
   readonly cmd: string;
@@ -21,7 +21,7 @@ export class CommandError extends PQError {
   }
 }
 
-/** 下单专用错误（带本次幂等键）。 */
+/** 下单专用错误（带本次幂等键；code 含 risk_rejected/malformed/trading_session_offline 等）。 */
 export class PlaceOrderError extends CommandError {
   clientOrderId: string | null;
 

@@ -11,7 +11,8 @@ test("协议常量与服务端词表逐字一致", () => {
   assert.equal(ENVELOPE_VERSION, 1);
   assert.deepEqual(TOPIC_ASSETS, ["fut", "stock", "idx", "fund", "opt", "cont", "combo"]);
   assert.deepEqual(TOPIC_KINDS, ["tick", "bar", "order", "trade", "position", "account"]);
-  assert.equal(ERROR_CODES.length, 13);
+  assert.equal(ERROR_CODES.length, 14);
+  assert.ok(ERROR_CODES.includes("trading_session_offline"));
   assert.deepEqual(PERIODS, [
     "M1", "M2", "M3", "M4", "M5", "M10", "M15", "M30", "M45", "H1", "H2", "H3", "H4", "D1",
   ]);

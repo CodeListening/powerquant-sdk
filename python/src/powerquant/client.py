@@ -630,7 +630,10 @@ class PQClient:
         - 市价单：``order_type="market"`` 且 ``price=None``（线缆发送 0.0 = 服务端
           参考最新价）；非市价单 ``price=None`` 本地 ValueError；
         - 受理 → :class:`PlaceReceipt`（state=accepted，deduped 标记幂等命中）；
-        - 风控/参数拒 → :class:`PlaceOrderError`（risk_rejected/malformed/...）；
+        - 风控/参数/交易会话未连接拒 → :class:`PlaceOrderError`
+          （risk_rejected/malformed/trading_session_offline/...）；
+          ``trading_session_offline`` = 账户网关未连接前置快速失败（不占幂等键、
+          不扣风控预留），按提示自动登录或 ``account_connect`` 后同键重试；
         - 分歧窗口（服务端 timeout/unreachable、代理 502/503/504、本地超时/传输异常）→ 自动按键
           查询对账：确认受理则返回 ``reconciled=True`` 回执；仍未知 →
           :class:`UnknownOutcome`（**不自动补发**；持同一键显式重试安全）。

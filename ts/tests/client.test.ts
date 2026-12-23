@@ -103,6 +103,27 @@ test("风控拒绝抛 PlaceOrderError（code/clientOrderId）", async () => {
   client.close();
 });
 
+test("交易会话未连接抛 PlaceOrderError(trading_session_offline)", async () => {
+  const { client } = await ready(handler({
+    place_order: jsonRsp({
+      v: 1,
+      ok: false,
+      error: {
+        code: "trading_session_offline",
+        message: "交易会话未连接：账户 a 网关当前状态为 disconnected",
+      },
+    }),
+  }));
+  await assert.rejects(
+    () => client.placeOrder({ ...ORDER, clientOrderId: "cid-offline" }),
+    (e: unknown) =>
+      e instanceof PlaceOrderError &&
+      e.code === "trading_session_offline" &&
+      e.clientOrderId === "cid-offline",
+  );
+  client.close();
+});
+
 test("本地超时→按键对账确认受理（reconciled=true）", async () => {
   let n = 0;
   const h = (c: FetchCall): Response => {

@@ -123,6 +123,7 @@ def test_error_code_vocab_is_additive_mirror() -> None:
         "confirmation_required",
         "rate_limited",
         "account_invalid",
+        "trading_session_offline",
         "unauthorized",
         "forbidden",
     )

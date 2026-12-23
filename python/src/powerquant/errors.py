@@ -13,7 +13,8 @@ class CommandError(PQError):
     """通用命令失败（REST / WS 信封 ok=false 或 HTTP 非 2xx）。
 
     Attributes:
-        code: 信封/本地错误码（malformed / empty / forbidden / unauthorized / ...）。
+        code: 信封/本地错误码（malformed / empty / forbidden / unauthorized /
+            trading_session_offline / ...）。
         message: 服务端文案（风控拒恒 ``[gate] reason`` 形态）。
         cmd: 触发失败的命令名（本地拦截时为命令名，未知可空）。
     """
@@ -29,7 +30,8 @@ class PlaceOrderError(CommandError):
     """订单命令（place_order）失败：订单场景专用，保留幂等键。
 
     Attributes:
-        code: 信封错误码（risk_rejected / timeout / malformed / ...）。
+        code: 信封错误码（risk_rejected / timeout / malformed /
+            trading_session_offline / ...）。
         message: 服务端文案（风控拒恒 ``[gate] reason`` 形态）。
         client_order_id: 本次请求的幂等键（超时/不可达 = 分歧窗口，按键查询对账）。
     """

@@ -214,6 +214,37 @@ async def test_place_order_rest_ok_deduped_and_risk_reject() -> None:
         await client.close()
 
 
+async def test_place_order_trading_session_offline_maps_to_place_order_error() -> None:
+    """未登录下单码位透出：trading_session_offline → PlaceOrderError（不进入分歧对账）。"""
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        await client.start(["order:*"], resync_on_start=True)
+        server.place_order_script.append(
+            {
+                "ok": False,
+                "error": {
+                    "code": "trading_session_offline",
+                    "message": "交易会话未连接：账户 acct1 网关当前状态为 disconnected",
+                },
+            }
+        )
+        with pytest.raises(PlaceOrderError) as exc_info:
+            await client.place_order(
+                account="acct1",
+                inst="rb2705.SHFE",
+                direction="buy",
+                offset="open",
+                order_type="gfd",
+                price=3200.0,
+                volume=1,
+                client_order_id="offline/k1",
+            )
+        assert exc_info.value.code == "trading_session_offline"
+        assert exc_info.value.cmd == "place_order"
+        assert exc_info.value.client_order_id == "offline/k1"
+        await client.close()
+
+
 async def test_place_order_401_403_gate_denied() -> None:
     async with MockPQServer() as server:
         client = mk_client(server)

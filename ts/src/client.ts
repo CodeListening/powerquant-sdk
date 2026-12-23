@@ -530,7 +530,12 @@ export class PQClient {
 
   // ------------------------------------------------------------ 下单 / 查询
 
-  /** 幂等下单。同键重试时 overrides 不生效（服务端去重返回原单），改价须换 clientOrderId。 */
+  /**
+   * 幂等下单。同键重试时 overrides 不生效（服务端去重返回原单），改价须换 clientOrderId。
+   * 交易会话未连接（账户网关非 connected）→ 服务端前置快速失败
+   * `PlaceOrderError(code="trading_session_offline")`（不占幂等键/不扣风控预留，
+   * 不进分歧对账；按提示自动登录或 account_connect 后同键重试）。
+   */
   async placeOrder(p: PlaceOrderParams): Promise<PlaceReceipt> {
     if (!this._consistent) {
       throw new InconsistentStateError("事件流未一致（缺口补发/重同步未完成）——状态一致前禁止下单");

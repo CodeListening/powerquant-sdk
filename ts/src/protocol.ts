@@ -17,7 +17,7 @@ const isTradeKind = (kind: string): boolean => (TRADE_KINDS as readonly string[]
 export const ERROR_CODES = [
   "unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist",
   "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid",
-  "unauthorized", "forbidden",
+  "trading_session_offline", "unauthorized", "forbidden",
 ] as const;
 /** canonical 14 档周期（与契约词表一致）。 */
 export const PERIODS = [
