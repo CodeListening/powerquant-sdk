@@ -394,13 +394,13 @@ class PQClient:
 
     async def _handle_gap(self, gap: dict[str, Any], *, on_connect: bool) -> None:
         """subscribe 应答的 gap 判定处置（replay / full_resync / 无缺口）。"""
-        if not gap:
+        advice = gap.get("advice")
+        if not gap or advice == "none":
             if on_connect and self._needs_resync:
                 await self.resync(reason="startup")
             else:
                 self._set_consistent(True)
             return
-        advice = gap.get("advice")
         if advice == "replay":
             replayed = int(gap.get("replayed") or 0)
             self._replay_remaining = replayed

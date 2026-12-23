@@ -847,6 +847,32 @@ async def test_resync_all_three_paths_fail_keeps_inconsistent() -> None:
         await client.close()
 
 
+async def test_gap_advice_none_matches_no_gap_semantics() -> None:
+    """advice=none 视同无缺口：首次启动仍做 startup 校准，已校准则直接一致态。"""
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        snaps: list[dict] = []
+        client.add_resync_handler(lambda s: snaps.append(s) or asyncio.sleep(0))
+        server.next_gap = {"advice": "none"}
+        await client.start(["fut.tick:*"], resync_on_start=True)
+        assert client.consistent is True
+        assert len(snaps) == 1 and snaps[-1]["reason"] == "startup"
+        assert [r["path"] for r in server.rest_requests if r["method"] == "GET"] == [
+            "/api/v1/accounts", "/api/v1/positions", "/api/v1/orders"
+        ]
+        await client.close()
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        snaps = []
+        client.add_resync_handler(lambda s: snaps.append(s) or asyncio.sleep(0))
+        server.next_gap = {"advice": "none"}
+        await client.start(["fut.tick:*"], resync_on_start=False)
+        assert client.consistent is True
+        assert snaps == []
+        assert server.rest_requests == []
+        await client.close()
+
+
 async def test_full_resync_and_unknown_gap_advice(monkeypatch) -> None:
     async with MockPQServer() as server:
         client = mk_client(server)

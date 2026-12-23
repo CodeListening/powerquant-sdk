@@ -518,6 +518,17 @@ test("gap replay：补发期间禁止下单，replay 帧收满恢复", async () 
   client.close();
 });
 
+test("gap advice=none：无缺口且非 null，置 consistent 且不发 REST 校准", async () => {
+  const { client, calls } = wsClient({}, { advice: "none" });
+  const snapshots: Json[] = [];
+  client.addResyncHandler((s) => { snapshots.push(s); });
+  await client.connect(["fut.tick:*"]);
+  assert.equal(client.consistent, true);
+  assert.equal(calls.length, 0);
+  assert.equal(snapshots.length, 0);
+  client.close();
+});
+
 test("gap full_resync：REST 快照校准后才置 consistent", async () => {
   const { client, wsList } = wsClient({}, { advice: "full_resync" });
   const snapshots: Json[] = [];

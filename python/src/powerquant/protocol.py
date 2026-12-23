@@ -345,8 +345,13 @@ def validate_pattern(pattern: str) -> None:
         if "*" in parts[0] and parts[0] != "*":
             raise ValueError("通配 * 只允许作为最后一段整段")
         return
-    if "*" in rest and rest != "*":
-        raise ValueError("通配 * 只允许作为最后一段整段")
+    parts = rest.split(":")
+    if len(parts) > 2 or any(not p for p in parts):
+        raise ValueError("rest 段须为 {symbol}[:{period}] 非空")
+    for i, part in enumerate(parts):
+        # 与 TS/服务端词表一致：尾段整段 * 合法（含 fut.bar:<symbol>:* 的周期位）。
+        if "*" in part and (i != len(parts) - 1 or part != "*"):
+            raise ValueError("通配 * 只允许作为最后一段整段")
     parts_head = head.split(".")
     if len(parts_head) != 2 or not all(parts_head):
         raise ValueError("pattern head 段须为 {asset}.{kind}")
@@ -355,10 +360,9 @@ def validate_pattern(pattern: str) -> None:
         raise ValueError(
             f"交易类 topic 须无 asset 前缀（形如 order:{{symbol}}）: {pattern!r}"
         )
-    if asset != "*" and asset not in TOPIC_ASSETS:
+    if asset == "*" or kind == "*":
+        raise ValueError("head 段通配 * 仅允许无 rest 的 fut.* 形")
+    if asset not in TOPIC_ASSETS:
         raise ValueError(f"asset 段词表外: {asset!r}")
-    if kind != "*" and kind not in TOPIC_KINDS:
+    if kind not in TOPIC_KINDS:
         raise ValueError(f"kind 段词表外: {kind!r}")
-    rest_parts = rest.split(":")
-    if len(rest_parts) > 2 or any(not p for p in rest_parts):
-        raise ValueError("rest 段须为 {symbol}[:{period}] 非空")

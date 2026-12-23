@@ -109,6 +109,47 @@ def test_topic_validate_publish_vs_pattern() -> None:
         validate_pattern("stock.order:*")
 
 
+def test_validate_pattern_contract_table_matches_ts_and_hub() -> None:
+    """对照表：与 TS validatePattern / 服务端 hub 词表逐项一致（ValueError）。"""
+    valid = (
+        "*",
+        "fut.*",
+        "fut.tick:*",
+        "fut.bar:au2612.SHFE:*",
+        "fut.tick:au2612.SHFE",
+        "order:*",
+        "trade:rb2705.SHFE",
+        "position:*",
+        "account:acct1",
+    )
+    invalid = (
+        "",
+        "fut.tick:au 2612",
+        "fut.tick:au*",
+        "fut.bar:au2612*:*",
+        "fut.bar:*:M1",
+        "fut.bar:*:*",
+        "fut.*:x",
+        "fut.*:*",
+        "*.*:x",
+        "*.tick:*",
+        "dog.tick:*",
+        "dog.*",
+        "fut.depth:*",
+        "order:au*",
+        "order:au2612.SHFE:M1",
+        "fut.tick:",
+        "fut.tick:au2612.SHFE:M1:extra",
+    )
+    for p in valid:
+        validate_pattern(p)
+    for p in invalid:
+        with pytest.raises(ValueError):
+            validate_pattern(p)
+    with pytest.raises(ValueError, match="交易类 topic 须无 asset 前缀"):
+        validate_pattern("stock.order:*")
+
+
 def test_error_code_vocab_is_additive_mirror() -> None:
     """词表镜像契约错误码词表（additive-only；新增码追加不删改）。"""
     base = (

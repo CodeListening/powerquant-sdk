@@ -310,7 +310,7 @@ export class PQClient {
 
   private async _handleGap(gap: Json): Promise<void> {
     const advice = gap.advice;
-    if (!advice) { this._setConsistent(true); return; }
+    if (!advice || advice === "none") { this._setConsistent(true); return; }
     if (advice === "replay") {
       const n = Number(gap.replayed ?? 0);
       this._replayRemaining = Number.isFinite(n) && n > 0 ? n : 0;
