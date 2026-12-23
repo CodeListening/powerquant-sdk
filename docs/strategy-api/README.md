@@ -54,6 +54,22 @@
 schema 校验消费方：Python SDK 测试（`python/` pytest 读本目录校验样例帧）；
 服务端与 SDK 双侧测试共享同一契约词表与样例帧。
 
+### 交易会话静默（控制面 additive，桌面 push_direct 既有面）
+
+服务端交易网关状态变化经控制面 `hq.channel:<id>` 事件直投全部在线 WS 连接
+（desktop `crates/engine/src/engine.rs` `note_status` → `hub.push_direct`：
+`seq=0`、`replay=true`，不计入会话补发窗、不推进消费方 expected、不受订阅词表
+过滤）：`Event.data.code` = `channel_stopped` / `channel_resumed`（伴生 `channel` /
+`status` / `error`）。信封 v1、WS 与 REST 命令词表、topic 词表均零改动；SDK
+**不需订阅**该 topic。
+
+- `channel_stopped` → 策略进入静默：仅回心跳（服务端 `Rsp{req_id:"-",cmd:"ping"}`
+  与 WS 保活照常），停下单与交易查询（本地快速失败 `InconsistentStateError`），
+  保留内部状态、不抛错不退出。
+- `channel_resumed` → 按现行 resync 惯例校准（accounts / positions / orders 三路
+  REST 快照，reason=`channel_resumed`）；校准完成前下单沿用一致性守卫快速失败，
+  校准成功自动恢复交易，失败保持不一致态。
+
 ## 版本政策
 
 - **additive 直接进 v1 信封**：新增可选参数、新增命令、新增 topic、新增错误码、

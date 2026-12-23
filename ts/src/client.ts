@@ -197,6 +197,7 @@ export class PQClient {
   private _replayRemaining = 0;
   private _identity: Json | null = null;
   private _consistent = false;
+  private _silent = false;
   private _closed = false;
   private _pingTimer: ReturnType<typeof setTimeout> | null = null;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -217,6 +218,8 @@ export class PQClient {
   }
 
   get consistent(): boolean { return this._consistent; }
+  /** 交易会话静默（channel_stopped → 仅心跳/保活，停下单与交易查询）。 */
+  get silent(): boolean { return this._silent; }
   get lastSeq(): number { return this._lastSeq; }
   get identity(): Json | null { return this._identity; }
   get session(): string { return this._session; }
@@ -345,6 +348,19 @@ export class PQClient {
       return;
     }
     const ev = frame as Event;
+    // 控制面会话可用信号（desktop note_status → hq.channel:<id> push_direct）；
+    // 不占补发计数、不进业务事件回调。
+    if (ev.topic.startsWith("hq.channel:")) {
+      const code = ev.data.code;
+      if (code === "channel_stopped") {
+        this._silent = true;
+        this._setConsistent(false);
+      } else if (code === "channel_resumed") {
+        this._silent = false;
+        void this.resync("channel_resumed");
+      }
+      return;
+    }
     if (ev.seq > this._lastSeq) this._lastSeq = ev.seq;
     if (this._replayRemaining > 0) {
       if (ev.replay) {
@@ -425,7 +441,18 @@ export class PQClient {
 
   // ------------------------------------------------------------ REST 面
 
+  private _checkSilent(): void {
+    if (this._silent) {
+      throw new InconsistentStateError("交易会话不可用（静默中）——停止下单与交易查询");
+    }
+  }
+
   async restGet(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
+    this._checkSilent();
+    return this._restGetRaw(path, params);
+  }
+
+  private async _restGetRaw(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
     const url = new URL(path, `${this.baseUrl}/`);
     if (params) {
       for (const [k, v] of Object.entries(params)) {
@@ -436,6 +463,7 @@ export class PQClient {
   }
 
   async restCmd(cmd: string, params: Json): Promise<Json> {
+    this._checkSilent();
     const body = JSON.stringify({ v: ENVELOPE_VERSION, req_id: newReqId(), cmd, params });
     return this._requestHttp(new URL("/api/v1/cmd", `${this.baseUrl}/`).toString(), {
       method: "POST",
@@ -508,7 +536,7 @@ export class PQClient {
     ] as const;
     await Promise.all(paths.map(async ([key, path, field]) => {
       try {
-        const data = await this.restGet(path);
+        const data = await this._restGetRaw(path);
         snapshot[key] = data[field] ?? [];
       } catch (e) {
         failed.push(key); // 三路任一失败 → 不一致态（不吞失败）
@@ -524,6 +552,7 @@ export class PQClient {
   }
 
   private _setConsistent(value: boolean): void {
+    if (this._silent) value = false;
     this._consistent = value;
     for (const fn of this._stateHandlers) safeCall(fn, value);
   }

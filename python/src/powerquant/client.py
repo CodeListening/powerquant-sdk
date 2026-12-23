@@ -163,6 +163,8 @@ class PQClient:
         #: 一致性守卫：True = 事件流与柜台状态一致，允许下单。
         self.consistent: bool = False
         self.connected: bool = False
+        #: 交易会话静默（ChannelStopped → 仅心跳/保活，停下单与交易查询）。
+        self.silent: bool = False
         #: 当前是否在 SDK 回调派发中（Strategy 回调内 stop() 不自等用）。
         self.in_callback: bool = False
 
@@ -348,6 +350,17 @@ class PQClient:
             await self._on_event(frame)
 
     async def _on_event(self, ev: Event) -> None:
+        # 控制面会话可用信号（desktop note_status → hq.channel:<id> push_direct，
+        # seq=0/replay=true）；不占补发计数、不进业务回调。
+        if ev.topic.startswith("hq.channel:"):
+            code = ev.data.get("code")
+            if code == "channel_stopped":
+                self.silent = True
+                self._set_consistent(False)
+            elif code == "channel_resumed":
+                self.silent = False
+                await self.resync(reason="channel_resumed")
+            return
         # seq 单调推进（session 基线；乱序/回退以 max 防回退）
         if ev.seq > self.last_seq:
             self.last_seq = ev.seq
@@ -432,7 +445,7 @@ class PQClient:
             ("orders", "/api/v1/orders", "orders"),
         ):
             try:
-                snapshot[key] = (await self.rest_get(path)).get(field, [])
+                snapshot[key] = (await self._rest_get(path)).get(field, [])
             except Exception as exc:  # noqa: BLE001 —— 逐路记录，不吞
                 failed.append(key)
                 errors[key] = f"{type(exc).__name__}: {exc}"
@@ -461,6 +474,8 @@ class PQClient:
         return snapshot
 
     def _set_consistent(self, value: bool) -> None:
+        if self.silent:
+            value = False
         if self.consistent != value:
             self.consistent = value
             log.debug("一致性态：%s", value)
@@ -527,9 +542,14 @@ class PQClient:
         finally:
             self._inflight.discard(task)
 
+    def _check_silent(self) -> None:
+        if self.silent:
+            raise InconsistentStateError("交易会话不可用（静默中）——停止下单与交易查询")
+
     async def _rest_cmd(
         self, cmd: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        self._check_silent()
         params = params or {}
         req = Req(cmd=cmd, params=params)
         body = {"v": req.v, "req_id": req.req_id, "cmd": cmd, "params": params}
@@ -849,7 +869,11 @@ class PQClient:
 
     async def rest_get(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         """GET 查询（信封 Rsp）；401/403 → :class:`GateDenied`，其余非 2xx /
-        ok=false → :class:`CommandError`。"""
+        ok=false → :class:`CommandError`。静默期间拒交易查询。"""
+        self._check_silent()
+        return await self._rest_get(path, params)
+
+    async def _rest_get(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         rsp = await self._http_send("GET", path, params=params)
         if rsp.status_code == 401:
             raise GateDenied("unauthorized", _err_msg(rsp))

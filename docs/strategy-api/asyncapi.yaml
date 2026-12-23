@@ -58,6 +58,8 @@ channels:
             examples:
               - { v: 1, type: event, topic: "fut.tick:rb2705.SHFE", ts: 1765500000121, seq: 121, data: {} }
               - { v: 1, type: event, topic: "order:rb2705.SHFE", ts: 1765500000200, seq: 122, replay: true, data: {} }
+              # 控制面会话可用信号（push_direct：seq=0/replay=true，不入补发窗；详见 README.md）
+              - { v: 1, type: event, topic: "hq.channel:ctp", ts: 1765500000201, seq: 0, replay: true, data: { code: channel_stopped, channel: ctp, status: disconnected, error: null } }
     publish:
       summary: 客户端 → 服务端（Req 信封，只许会话四命令；应答经同连接 Rsp 帧 req_id 关联）
       description: |
