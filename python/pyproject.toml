@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "powerquant"
+version = "0.4.0"
+description = "PowerQuant Strategy SDK — 策略接入 PowerQuant 桌面端的官方 Python 库（连接 / 订阅 / 幂等下单 / 断线恢复范式）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "PowerQuant" }]
+keywords = ["quant", "trading", "futures", "ctp", "powerquant"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+  "websockets>=11",
+  "httpx>=0.25",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "jsonschema>=4.20",
+]
+
+[project.urls]
+Homepage = "https://github.com/powerquant/powerquant"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/powerquant"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

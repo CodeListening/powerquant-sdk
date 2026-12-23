@@ -1,0 +1,175 @@
+asyncapi: 2.6.0
+info:
+  title: PowerQuant Strategy API — WS 面
+  version: "2.0.0"
+  description: |
+    Strategy API v2.0 WebSocket 面（WS 命令面整体移除、REST-first）。连接 `ws://<host>/ws`（远程须 WSS，见
+    docs/strategy-api/README.md 远程边界）。双向帧一律信封 v1 JSON（信封形状与
+    错误码词表较 v1 零改动，`v` 恒 1）。
+    **WS 鉴权**：握手子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`；
+    服务端解析 `pq-token.*` 段并在升级前验签（缺失/非法 → 401，不进入 hello），
+    验签通过且报价含 `pq.v1` 才选定升级；`?token=` 已删除。鉴权恒开（无旁路开关）。
+    **WS 上行只承载会话四命令** `hello` / `subscribe` / `unsubscribe` / `ping`
+    （会话、订阅、续传与保活锚在连接上）；其余全部命令（下单、撤单、查询、
+    md_* / account_* / token_* / plugin_* / settings_* …）一律走 REST
+    `POST /api/v1/cmd`（openapi.yaml，命令正本）。WS 上收到四命令之外的 cmd →
+    `ws_command_removed` 拒绝信封（malformed，命令不分派）。
+    语义正本：docs/strategy-api/README.md；人类可读稿：docs/contract.md。
+servers:
+  - url: ws://127.0.0.1:9600/ws
+    protocol: ws
+    description: 本机缺省（loopback only；远程走 wss:// 反代）
+  - url: wss://<host>/ws
+    protocol: wss
+    description: 远程（须显式关闭 `api.loopback_only` 开启，关闭后允许任意地址含公网明文直连，鉴权恒开；生产建议 TLS 反代终止）
+
+channels:
+  /:
+    description: 单一 WS 通道：会话四命令请求/应答 + 事件订阅扇出（topic 订阅制）；不承载业务命令
+    subscribe:
+      summary: 服务端 → 客户端（Rsp 应答 / Event 事件 / 心跳）
+      description: |
+        单一出站队列串行下发；Event 带 per-connection 单调 seq（订阅制：
+        只收已订阅 topic 匹配帧）。心跳 = `Rsp{req_id:"-", cmd:"ping",
+        data:{hb:true,ts}}`（每 ping_secs 秒，不占 Event seq）。
+      message:
+        oneOf:
+          - name: rspFrame
+            payload: { $ref: "schema/envelope.rsp.json" }
+          - name: wsCommandRemoved
+            description: |
+              v2.0 错误形：WS 上收到四命令之外的 cmd（含未知命令名）。命令不分派、
+              无副作用；信封 `cmd` / `req_id` 原样回显，`data` 缺席。
+              判别：`error.code == "malformed"` 且 `error.message` 以
+              `[ws_command_removed]` 起头。
+            payload: { $ref: "schema/envelope.rsp.json" }
+            examples:
+              - v: 1
+                type: rsp
+                req_id: "c-1"
+                cmd: place_order
+                ok: false
+                error:
+                  code: malformed
+                  message: "[ws_command_removed] WS 连接面不承载命令 \"place_order\""
+                  suggestion: "命令请走 POST /api/v1/cmd（信封同形 {v:1, req_id, cmd, params}）；WS 只保留 hello / subscribe / unsubscribe / ping"
+          - name: eventFrame
+            payload: { $ref: "schema/envelope.event.json" }
+            examples:
+              - { v: 1, type: event, topic: "fut.tick:rb2705.SHFE", ts: 1765500000121, seq: 121, data: {} }
+              - { v: 1, type: event, topic: "order:rb2705.SHFE", ts: 1765500000200, seq: 122, replay: true, data: {} }
+    publish:
+      summary: 客户端 → 服务端（Req 信封，只许会话四命令；应答经同连接 Rsp 帧 req_id 关联）
+      description: |
+        v2.0：白名单 = `hello` / `subscribe` / `unsubscribe` / `ping`。其余命令
+        （place_order / cancel_order / get_* / token_* / md_* / account_* / …）
+        一律走 REST `POST /api/v1/cmd`（openapi.yaml）；在 WS 上发送会收到
+        `wsCommandRemoved` 拒绝信封。鉴权在升级前完成（子协议验签，缺失/非法 →
+        401 `unauthorized`）；上行白名单见上。
+      message:
+        oneOf:
+          - name: hello
+            description: |
+              会话参数（连接级；同连接重复声明以最后一次为准）。**hello 不声明身份**：
+              身份由 WS 握手凭证承载（token id）。参数仅 md_source 与插件 manifest；
+              应答 = 服务端确认选源/插件会话，不回显身份字段。params 带 manifest 时为
+              插件接入路径。
+              md_source（additive）：行情来源偏好
+              auto/local/official；缺省/空串 = 未声明（落设置默认
+              market_data.md_source_default），显式 auto = 不过滤的合并流，
+              压过设置默认。优先级 = 显式 subscribe{channel} > 本键
+              （auto/local/official 都算显式）> 设置默认 > auto 合并流。
+              local 偏好下合并流 forming 候选为服务器帧/种子合并态时，本地
+              forming 另行定向补投（extra.src=local，与合并流候选各自节流）。
+            payload: { $ref: "schema/hello.params.json" }
+            examples:
+              - { md_source: official }
+              - { manifest: { id: tick-recorder } }
+          - name: subscribe
+            description: |
+              订阅（整体替换 topics；`*` 只允许最后一段整段）。带 session +
+              last_seq 走断线重连续传：缺口在补发窗口（固定 4096 帧）内
+              `gap.advice="replay"` 按原 seq 补发 replay=true 帧；超窗
+              `gap.advice="full_resync"`——用 REST 快照校准，一致前禁止下单。
+              未知 session 按新会话处理（基线 0）并出声。channel additive
+              显式给出时压过 hello.md_source。
+              filter additive：`filter{account?,asset?,kind?}` 为 pre-seq 会话级
+              配置（与 channel_filter 同层同语义：字段内 OR、字段间 AND；省略字段
+              = 不约束，空数组 malformed；未知键 fail-closed）。filter 变更须重订阅
+              （新 subscribe 携带新 filter），切换时清补发窗并触发 full_resync，
+              客户端以 REST 快照校准。
+              bar 帧在 `extra.src` additive 带来源标记（local/seed/server）。
+              additive：历史回源 bar 在 `extra` 可带 `server_id`（写入
+              该 bar 的行情服务实例主键）与 `upstream_src`（上游来源原始值），
+              未知不带键；与 `extra.src` 不相撞、不覆盖。
+            payload: { $ref: "schema/subscribe.params.json" }
+            examples:
+              - topics: ["fut.tick:rb2705.SHFE", "order:*", "trade:*"]
+                session: "ma-cross/i-01"
+                last_seq: 120
+              - topics: ["order:*", "trade:*"]
+                filter: { account: ["acct1"], kind: ["order", "trade"] }
+          - name: unsubscribe
+            description: |
+              从当前订阅集移除 `topics` 所列 topic（整体替换语义的补集操作）；
+              `topics` 缺省/空 = 不移除（清空全部用 `subscribe{topics: []}`）。
+              应答 `data = {removed: [...], topics: [...当前订阅集]}`。
+            payload:
+              type: object
+              properties:
+                topics: { type: array, items: { type: string, minLength: 1 } }
+            examples:
+              - topics: ["fut.tick:rb2705.SHFE"]
+          - name: ping
+            description: 应用层探活；应答 `Rsp{cmd:"ping", data:{pong:true, ts}}`。
+            payload:
+              type: object
+  # ===== 事件 topic 词表（市场 {asset}.{kind}:{symbol}[:{period}]；交易/账户 {kind}:{symbol|account} 单段 head 无 asset 前缀，旧形带前缀拒收；通配只许末段） =====
+  "fut.tick:{symbol}":
+    subscribe:
+      summary: 行情 tick（`{asset}.tick:<合约>`；asset ∈ fut/stock/idx/fund/opt/cont/combo）
+      message:
+        payload:
+          type: object
+  "fut.bar:{symbol}:{period}":
+    subscribe:
+      summary: K 线（final bar；forming 桶不透出）
+      message:
+        payload:
+          type: object
+  "order:{symbol}":
+    subscribe:
+      summary: 订单回报（订单行全量快照；source 服务端绑定归因；含 client_order_id 回显）
+      message:
+        payload: { $ref: "schema/order.json" }
+  "trade:{symbol}":
+    subscribe:
+      summary: 成交回报
+      message:
+        payload:
+          type: object
+  "position:{account}":
+    subscribe:
+      summary: 持仓更新（柜台快照 broker / 成交派生 netting；交易/账户类单段 head 无 asset 前缀）
+      message:
+        payload:
+          type: object
+          description: |
+            持仓快照载荷：{account, positions, as_of?, source, stale}。
+            as_of = 本机收到柜台快照的 epoch 毫秒（未知不带键）；
+            source = broker | computed（多账户持仓查询应答顶层可出 mixed）；
+            stale = 该账户网关状态非 connected（事件帧恒 false，查询应答现算）；
+            PositionRow 行内不带元数据键（position_model: broker | netting）。
+  "account:{account}":
+    subscribe:
+      summary: 账户资金更新（静态权益 + 派生盈亏/占用/可用）
+      message:
+        payload:
+          type: object
+          description: |
+            账户载荷两种：柜台查询帧为 Account（形状不变）；成交派生帧与
+            get_accounts / /api/v1/funds 行为 AccountView，额外带 as_of?/source
+            （broker | computed；无 stale 键）；position_model：柜台账户快照读数
+            broker / 成交派生 netting。
+
+defaultContentType: application/json

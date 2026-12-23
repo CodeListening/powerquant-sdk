@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hello.params.json",
+  "title": "hello 参数（策略接入 / 插件接入）",
+  "type": "object",
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "description": "插件 manifest（12-13 插件化 additive；存在 = 插件接入路径，与策略路径互斥）"
+    },
+    "md_source": {
+      "type": "string",
+      "enum": ["auto", "local", "official"],
+      "default": "auto",
+      "description": "行情来源偏好（additive）：local=只收本地行情通道 tick 与本地聚合根/forming（合并流 forming 候选为服务器帧/种子合并态时，本地 forming 仍定向补投，extra.src=local）；official=只收远程行情通道 tick 与服务器根/服务器 forming 帧；auto=不过滤的合并流。缺省/空串=落设置默认 market_data.md_source_default；显式 \"auto\" 压过设置默认。优先级 = 显式 subscribe{channel} > 本键（auto/local/official 都算显式）> 设置默认 > auto 合并流；词表外 malformed 拒收"
+    }
+  }
+}

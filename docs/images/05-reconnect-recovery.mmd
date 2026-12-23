@@ -1,0 +1,20 @@
+%% 图 5：断线恢复状态机（replay 补发 / full_resync 重同步，一致前禁止下单）
+stateDiagram-v2
+  direction LR
+  [*] --> connecting
+  connecting: 连接中（WS 握手 → hello → subscribe）
+  consistent: 一致（consistent = true，可下单）
+  replaying: 补发中（gap.advice = replay）
+  resyncing: 重同步中（gap.advice = full_resync）
+  inconsistent: 不一致（consistent = false，守卫拒单）
+  disconnected: 断线（退避重连）
+  connecting --> consistent: 订阅无缺口 + REST 三路快照全成
+  connecting --> inconsistent: 启动校准失败
+  consistent --> disconnected: 连接丢失 / 入站静默超 ping_timeout
+  disconnected --> replaying: 重连成功且缺口在补发窗口（gap.advice = replay）
+  disconnected --> resyncing: 缺口超窗（gap.advice = full_resync）
+  replaying --> consistent: replay 帧按原 seq 吞完（gap.replayed 出补发数）
+  resyncing --> consistent: REST 三路快照全成 + on_resync 校准完成
+  resyncing --> inconsistent: 任一路失败（partial / failed / errors 出声）
+  inconsistent --> resyncing: 退避重试
+  consistent --> [*]: stop()

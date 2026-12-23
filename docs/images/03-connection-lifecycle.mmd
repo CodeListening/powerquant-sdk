@@ -1,0 +1,21 @@
+%% 图 3：连接生命周期时序（先建流、后快照、成功才一致）
+sequenceDiagram
+  autonumber
+  participant S as 你的策略
+  participant SDK as powerquant SDK
+  participant D as PowerQuant 桌面端
+  S->>SDK: run(ws_url, token)
+  SDK->>D: WS 握手（子协议 pq.v1, pq-token.base64url(token)）
+  SDK->>D: hello（仅 md_source 选源偏好，不声明身份）
+  D-->>SDK: hello 应答
+  SDK->>D: subscribe（topics + session 续传基线 + filter 可选）
+  D-->>SDK: subscribe 应答（gap 判定：无缺口 / replay / full_resync）
+  SDK->>D: REST 快照校准（accounts / positions / orders 三路）
+  D-->>SDK: 三路全成 → consistent = true
+  SDK->>S: on_start()（一致态就绪，允许下单）
+  loop 事件泵（直到 stop()）
+    D-->>SDK: 事件帧（tick / bar / order / trade / position / account）
+    SDK->>S: on_tick / on_bar / on_order / on_trade / on_position / on_account
+  end
+  S->>SDK: stop()
+  SDK->>S: on_stop() → 关闭连接（异常 / Ctrl-C 同样收尾）

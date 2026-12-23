@@ -1,0 +1,30 @@
+%% 图 2：SDK 组件图（Python 与 TypeScript 同构，契约同源受检）
+flowchart TB
+  subgraph PY["python/（Python ≥ 3.10）"]
+    direction TB
+    P1["client — 连接 / 订阅 / REST 命令 / 重连监督"]
+    P2["strategy — 策略基类与生命周期托管"]
+    P3["protocol — 信封与参数构造（单一落点）"]
+    P4["idempotency — 幂等键生成器"]
+    P5["errors — 错误层次"]
+  end
+  subgraph TS["ts/（浏览器 / Node ≥ 18）"]
+    direction TB
+    T1["client — 同构客户端"]
+    T2["strategy — 同构策略基类"]
+    T3["protocol — 同构协议构造"]
+    T4["idempotency — 同构幂等键"]
+    T5["errors — 同构错误层次"]
+  end
+  C["docs/strategy-api/<br/>契约正本（机器可读）<br/>openapi.yaml · asyncapi.yaml · schema/ · README.md"]
+  K["docs/contract.md<br/>交易契约（人类可读稿 · 策略面）"]
+  D["PowerQuant 桌面端（闭源）"]
+  PY -- "测试读 schema/ 校验样例帧（同源受检）" --> C
+  TS -- "同一词表与常量（同源受检）" --> C
+  C --- K
+  PY -- "REST + WS" --> D
+  TS -- "REST + WS" --> D
+  classDef oss fill:#e6f4ea,stroke:#2da44e,color:#1a7f37;
+  classDef closed fill:#f6f8fa,stroke:#8c959f,color:#57606a;
+  class PY,TS,C,K oss;
+  class D closed;

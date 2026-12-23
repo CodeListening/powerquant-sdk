@@ -1,0 +1,20 @@
+%% 图 6：开源边界（本仓有什么 / 没有什么）
+flowchart TB
+  subgraph OSS["本仓开源（MIT）"]
+    A1["python/ — Python SDK"]
+    A2["ts/ — TypeScript SDK"]
+    A3["docs/strategy-api/ — 契约正本（机器可读）"]
+    A4["docs/ — 文档、架构图与契约人类可读稿"]
+    A5["python/examples/ + tests/、ts/examples/ + tests/ — 示例与测试"]
+  end
+  subgraph CLOSED["不开源（闭源产品，免费使用）"]
+    B1["PowerQuant 桌面端（本机服务：REST + WebSocket）"]
+    B2["行情服务端"]
+  end
+  OSS -- "策略接入（127.0.0.1:9600）" --> CLOSED
+  style OSS fill:#e6f4ea,stroke:#2da44e
+  style CLOSED fill:#f6f8fa,stroke:#8c959f
+  classDef oss fill:#e6f4ea,stroke:#2da44e,color:#1a7f37;
+  classDef closed fill:#f6f8fa,stroke:#8c959f,color:#57606a;
+  class A1,A2,A3,A4,A5 oss;
+  class B1,B2 closed;

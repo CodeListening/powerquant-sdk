@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "place_order.params.json",
+  "title": "place_order 参数（幂等 + 可信归因）",
+  "type": "object",
+  "required": ["inst", "direction", "offset", "order_type", "price", "volume", "account"],
+  "additionalProperties": false,
+  "properties": {
+    "account": { "type": "string", "minLength": 1, "description": "账户 label（必填；交易通道实例面 = 账户）" },
+    "inst": { "type": "string", "description": "canonical 合约符号（如 au2612.SHFE）" },
+    "direction": { "enum": ["buy", "sell"] },
+    "offset": { "enum": ["open", "close", "close_today", "close_yesterday"] },
+    "order_type": { "enum": ["gfd", "fak", "fok", "market"] },
+    "price": { "type": "number", "description": "委托价；market 单传 0 = 参考最新价" },
+    "volume": { "type": "integer", "minimum": 1, "description": "委托手数（正整数）" },
+    "client_order_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\s]+$",
+      "description": "客户端幂等键：按（账户+键）去重——断线重放同键只产生一笔柜台单；跨策略撞键拒；建议 <session>/<日期>/<序号> 形态"
+    },
+    "source": {
+      "type": "string",
+      "description": "已废弃自报：服务端绑定为准；显式传值一期兼容告警改绑，后续版本拒收"
+    }
+  }
+}

@@ -1,0 +1,349 @@
+openapi: 3.1.0
+info:
+  title: PowerQuant Strategy API — REST 面
+  version: "2.0.0"
+  description: |
+    Strategy API v2.0 REST 面（WS 命令面整体移除、REST-first）。
+    应答一律统一 `Rsp` 信封（`ok` + `data`，失败
+    `error{code,message,suggestion?}`）。**REST 是命令正本**：`POST /api/v1/cmd`
+    承担全部 65 条命令（含探活 `ping`；下单、撤单、查询、md_* / account_* / token_* / plugin_* /
+    settings_* / instruments_pq_refresh …），同一命令内核、无旁路；WS 连接只保留会话四命令
+    hello / subscribe / unsubscribe / ping 与事件推送（asyncapi.yaml）。信封形状
+    与错误码词表较 v1 零改动（`v` 恒 1）。
+    语义正本：docs/strategy-api/README.md（词典与版本政策）；
+    人类可读稿：docs/contract.md。
+
+    鉴权恒开（无旁路开关，`127.0.0.1` 不例外）：全部 `/api/v1/*` 须带
+    `Authorization: Bearer <token>`；缺/坏凭证 **401**（信封码
+    `unauthorized`），已认证但权限不足 **403**（信封码 `forbidden`）。
+    免鉴权面仅 `/health` 与 SPA 静态资源 fallback。WS 面鉴权走握手子协议
+    （见 `/ws`，`?token=` 已删除）。
+
+    外部客户端使用 API 服务页创建的命名凭证（`Authorization: Bearer <token>`）。
+servers:
+  - url: http://127.0.0.1:9600
+    description: 本机缺省（loopback only）
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      summary: 探活（无鉴权；三键形状）
+      security: []
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  service: { type: string }
+                  version: { type: string }
+
+  /api/v1/meta:
+    get:
+      summary: 能力清单（网关、设置表单、对外端点自描述）
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/status:
+    get:
+      summary: 运行状态快照
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/quote:
+    get:
+      summary: 批量行情快照（逗号分隔 symbols；require-canonical）
+      parameters:
+        - { name: symbols, in: query, required: true,
+            schema: { type: string, examples: ["au2612.SHFE,ag2612.SHFE"] },
+            description: canonical 形态逗号分隔；非法整批拒（malformed） }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/kline:
+    get:
+      summary: 近 N 根 final bar（升序；聚合窗上界如实出声 count_returned）
+      parameters:
+        - { name: symbol, in: query, required: true, schema: { type: string, examples: ["au2612.SHFE"] } }
+        - { name: period, in: query, schema: { type: string, default: M1, examples: ["M1", "5m", "1h", "1d"] } }
+        - { name: count, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: source, in: query, schema: { type: string, enum: [auto, local, official], default: auto },
+            description: "additive：auto=本地优先回源链；official=只查服务器（不读本地窗，行情服务未连接 = 缺口如实 + 提示）；local=只读本地窗与叠加根（不触发回源）。meta.source（memory|server|mixed）语义不变" }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/instruments:
+    get:
+      summary: 合约清单（futures/options/combo/stocks 过滤 + limit 截断出声）
+      parameters:
+        - { name: market, in: query, schema: { type: string, enum: [futures, options, combo, stocks] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/latest_tick:
+    get:
+      summary: 最新 tick（缓存未命中 → empty，fail-closed 非故障）
+      parameters:
+        - { name: symbol, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/latest_bar:
+    get:
+      summary: 最新一根 final bar（聚合器无 final bar → empty）
+      parameters:
+        - { name: symbol, in: query, required: true, schema: { type: string } }
+        - { name: period, in: query, schema: { type: string, default: M1 } }
+        - { name: source, in: query, schema: { type: string, enum: [auto, local, official], default: auto },
+            description: "additive：语义同 /api/v1/kline 的 source" }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/accounts:
+    get:
+      summary: 账户列表（出声面 masked；password_set 布尔位）
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/positions:
+    get:
+      summary: 持仓（净额派生模型；今昨仓拆分非稳定契约）
+      parameters:
+        - { name: account, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/position_details:
+    get:
+      summary: 持仓明细（CTP InvestorPositionDetail 快照；无明细为空表）
+      parameters:
+        - { name: account, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/account_instruments:
+    get:
+      summary: 账户合约表查询（channel 必填；account 缺省返回该 channel 全部账户并集）
+      parameters:
+        - { name: channel, in: query, required: true, schema: { type: string, examples: ["ctp"] } }
+        - { name: account, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/trades:
+    get:
+      summary: 成交流水（倒序；容量上界内最近流水）
+      parameters:
+        - { name: account, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/orders:
+    get:
+      summary: 订单查询（倒序；account/status/source 字段间 AND）
+      parameters:
+        - { name: account, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, examples: ["submitted", "filled", "cancelled"] } }
+        - { name: source, in: query, schema: { type: string, examples: ["strategy:ma-cross", "manual"] },
+            description: "精确匹配订单行 source 全值（如 strategy:<token-id>）；缺省/空白不过滤，未知值返回空表" }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/funds:
+    get:
+      summary: 账户资金读数（静态权益 + 派生盈亏/占用/可用）
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/settings:
+    get:
+      summary: 设置项读取（凭据级键值零出声——secret=true 时 value=null）
+      parameters:
+        - { name: key, in: query, required: true, schema: { type: string, examples: ["market_data.md_source_default"] } }
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/risk/status:
+    get:
+      summary: 风控状态快照（交易日/停手锁存/日累计/配置）
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/tokens:
+    get:
+      summary: Token 列表（零哈希零明文；行含 id/name/permission/reserved/protected；Admin 级）
+      responses:
+        "200": { $ref: "#/components/responses/Rsp" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/cmd:
+    post:
+      summary: 统一命令面（命令正本；全部命令的唯一入口，无旁路）
+      description: |
+        请求体 = `{v:1, req_id, cmd, params}` 信封；应答体 = 同一 `Rsp` 信封。
+        HTTP 状态码与信封错误码同源：`unauthorized` → 401、`forbidden` → 403，
+        其余恒 200（成败看信封 `ok`）。每张订单必经引擎风控，与来源无关。
+        命令词表（含探活 ping；语义见 docs/contract.md）：
+        - 交易：`place_order` `cancel_order` `get_orders` `get_order` `get_order_by_client_id`
+          `get_positions` `get_position_details` `get_trades` `get_accounts`
+          `get_account_instruments` `get_strategies`
+          （`get_strategies` = 连接快照 `{token_id,name,session,connected_ms,md_source?}`，
+          数据源 = 握手验签后的连接注册表；`get_orders` params 可为
+          `{account?, status?, source?}`，`source` 精确匹配订单行 source 全值如
+          `strategy:<token-id>`，缺省/空白不过滤，响应形状 `{orders,count}` 不变）
+        - 行情通道：`md_connect` `md_disconnect` `get_md_status` `md_speedtest`
+          `get_md_channels` `md_channel_add` `md_channel_remove` `md_channel_update`
+          `get_md_channel_types` `get_md_brokers` `md_subscribe` `md_unsubscribe`
+          `get_md_subscriptions`
+        - 账户：`get_account_profiles` `account_connect` `account_disconnect`
+          `account_add` `account_update` `account_remove` `account_set_enabled`
+          `get_trader_status` `paper_reset`
+        - 统一登录：`get_auth_status` `auth_qr_start` `auth_qr_poll`
+          `get_auth_mp_status` `auth_mp_qr_start` `auth_mp_qr_poll`
+          `get_auth_profile` `auth_logout`
+        - 凭证：`token_create` `get_tokens` `token_update` `token_secret_get` `token_revoke` `token_delete`
+          （权限三档 `readonly`/`trade`/`admin`）
+        - 风控/审计：`risk_set_kill` `get_risk_status` `get_audit_tail`
+        - 幂等对账（admin）：`get_idem_unknown` `idem_reconcile`
+          （`get_idem_unknown` 列出当前全部 `state="unknown"` 幂等条目 `{entries,count}`；
+          `idem_reconcile` params `{account,client_order_id,action:"accept"|"forget"}`，
+          仅 unknown 可裁决，forget 遇订单簿 canonical 行拒；成功/拒绝均落审计）
+        - 合约表：`instruments_pq_refresh`（admin；强制走 pq 会话面分页取表，绕来源链，落盘 `instruments_pq_<交易日>.json` 并更新 `instruments_pq` 统计）
+        - 设置/插件/通知：`get_settings` `settings_set` `get_plugins` `plugin_start`
+          `plugin_stop` `plugin_set_enabled` `get_plugin_status` `get_plugin_rules`
+          `notify_send` `notify_channels_set` `get_notify_channels`
+        - 探活：`ping`
+        会话命令 `hello` / `subscribe` / `unsubscribe` 只在 WS 有意义（锚在连接
+        上），本端点不承载。`subscribe` 应答 `md_expansion`（行情订阅自动扩张 additive）：
+        行情 topic 自动扩张 `md_subscriptions` 的结果对象 `{applied, reason, source,
+        requested, accepted, rejected, expanded_symbols, added, existing, limit, note}`，
+        只读凭证 `applied=false, reason="readonly", note` 明确提示不扩张请操作员预订阅；
+        无行情 topic 且无既有扩张时为 `null`；详见 `docs/contract.md` §3.13。
+        身份与归因：身份 = token id（`hello` 不声明身份，参数仅 md_source/manifest）。
+        订单/调用 `source = strategy:<token-id>`（`default` 行为 `strategy:default`）；
+        旧形态 `strategy:<id>@<hash8>` 只读兼容（取 `@` 前段），新写入永不生成旧形态。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "schema/envelope.req.json" }
+      responses:
+        "200":
+          description: 命令应答（成败看信封 ok）
+          content:
+            application/json:
+              schema: { $ref: "schema/envelope.rsp.json" }
+        "401":
+          description: 缺/坏凭证（信封码 unauthorized）
+          content:
+            application/json:
+              schema: { $ref: "schema/envelope.rsp.json" }
+        "403":
+          description: 权限不足（信封码 forbidden）
+          content:
+            application/json:
+              schema: { $ref: "schema/envelope.rsp.json" }
+
+  /ws:
+    get:
+      summary: WebSocket 升级（会话四命令 + 事件流；不承载业务命令）
+      description: |
+        升级后走信封 v1 双向帧；鉴权走握手子协议
+        `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`：服务端解析
+        `pq-token.*` 段并在升级前验签（缺失/非法 → 401，不进入 hello），验签通过
+        且报价含 `pq.v1` 才选定升级；`?token=` 已删除。v2.0：上行只许 hello /
+        subscribe / unsubscribe / ping，其余命令在本端点收到
+        `ws_command_removed` 拒绝信封（malformed，message 前缀
+        `[ws_command_removed]`，不分派）——命令请走 `POST /api/v1/cmd`。
+        `subscribe` 应答 `data.md_expansion`（行情订阅自动扩张 additive，非行情 topic
+        时为 null）记录行情 topic 自动扩张 `md_subscriptions` 的结果：`applied` /
+        `reason`（readonly 时 `"readonly"` 且 `note` 提示只读凭证不扩张、请操作员
+        预订阅）/ `source`（`strategy:<token-id 或会话标识>`）/ `requested` /
+        `accepted` / `rejected`（超每会话上限 `market_data.subscribe_limit`，缺省
+        5000，0 回落 5000）/ `expanded_symbols`（含组合两腿）/ `added` / `existing` /
+        `limit` / `note`。语义正本 `docs/contract.md` §3.13。
+        协议正本 = asyncapi.yaml。
+      responses:
+        "101": { description: 升级成功（子协议选定 pq.v1） }
+        "401": { description: 缺/坏凭证或未报价 pq.v1（不进入 hello） }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Token 明文（pq_ 前缀）；按 id 管理，明文唯一出声面 = token_secret_get（admin 级）
+  responses:
+    Rsp:
+      description: Rsp 信封（ok+data 或 ok=false+error）
+      content:
+        application/json:
+          schema: { $ref: "schema/envelope.rsp.json" }
+    Unauthorized:
+      description: 缺/坏 Token（信封码 unauthorized）
+      content:
+        application/json:
+          schema: { $ref: "schema/envelope.rsp.json" }
+    Forbidden:
+      description: 已认证但权限不足（信封码 forbidden）
+      content:
+        application/json:
+          schema: { $ref: "schema/envelope.rsp.json" }
+
+  schemas:
+    # additive 字段补记（以下仅列本次补记的公开字段；完整行结构以公开契约为准）。
+    Account:
+      title: 资金快照（get_accounts / account）
+      type: object
+      properties:
+        frozen:
+          type: number
+          format: double
+          default: 0.0
+          description: "冻结资金合计（冻结保证金/手续费/现金等；公开）。缺省值 0.0，键始终出现。"
+    Position:
+      title: 持仓聚合行（get_positions / position）
+      type: object
+      properties:
+        open_avg_price:
+          type: ["number", "null"]
+          description: "开仓成本均价（与 avg_price 结算成本双基准）。未知/None 时键不出现。"
+        close_profit_by_date:
+          type: ["number", "null"]
+          description: "平仓盈亏（按日期，CTP CloseProfitByDate）。未知/None 时键不出现。"
+        close_profit_by_trade:
+          type: ["number", "null"]
+          description: "平仓盈亏（按成交，CTP CloseProfitByTrade）。未知/None 时键不出现。"
+    PositionDetail:
+      title: 持仓明细行（get_position_details）
+      type: object
+      properties:
+        close_volume:
+          type: ["integer", "null"]
+          description: "平仓量（CTP CloseVolume）。未知/None 时键不出现。"
+        close_amount:
+          type: ["number", "null"]
+          description: "平仓额（CTP CloseAmount）。未知/None 时键不出现。"

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.req.json",
+  "title": "请求信封 v1（客户端 → 服务端）",
+  "type": "object",
+  "required": ["v", "req_id", "cmd", "params"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1, "description": "信封契约版本；不匹配 fail-closed 拒收" },
+    "req_id": { "type": "string", "minLength": 1, "description": "请求 id；应答原样带回" },
+    "cmd": { "type": "string", "minLength": 1, "description": "命令名。契约 v2.0：REST POST /api/v1/cmd 承担全部命令（词表见 openapi.yaml /api/v1/cmd）；WS 上行只许 hello / subscribe / unsubscribe / ping（asyncapi.yaml），其余 cmd 收到 ws_command_removed" },
+    "params": { "type": "object", "description": "命令参数（各命令 schema）" }
+  }
+}

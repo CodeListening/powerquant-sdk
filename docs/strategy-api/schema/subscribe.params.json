@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "subscribe.params.json",
+  "title": "subscribe 参数（订阅制；整体替换 topics）",
+  "type": "object",
+  "required": ["topics"],
+  "properties": {
+    "topics": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "topic pattern：市场 {asset}.{kind}:{symbol}[:{period}]（tick/bar）；交易/账户 {kind}:{symbol|account}（order/trade/position/account，单段 head 无 asset 前缀，旧形带前缀拒收）；通配 * 只允许最后一段整段（* / fut.* / fut.tick:* / order:*）；fut.* 不再罩住交易事件"
+    },
+    "filter": {
+      "type": "object",
+      "description": "订阅过滤（pre-seq 会话级配置，与 channel_filter 同层同语义）：account/asset/kind 均为字符串数组，字段内 OR、字段间 AND；省略字段 = 不约束，空数组 = malformed；未知键 fail-closed 拒收（additionalProperties: false）。account 与帧 typed account 精确相等（帧无 account 维度如 tick 时放行）；market topic 的 asset/kind 与段相等，交易/账户 topic 无 asset 维度（filter.asset 不命中）且 kind 取单段 head。filter 变更须重订阅（新 subscribe 携带新 filter），切换时清补发窗并触发 full_resync，客户端以 REST 快照校准。",
+      "properties": {
+        "account": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "账户维度（字段内 OR）；空数组 malformed"
+        },
+        "asset": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "资产类维度（字段内 OR；取值须在 topic 词表内）；空数组 malformed"
+        },
+        "kind": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "事件种类维度（字段内 OR；取值须在 topic 词表内）；空数组 malformed"
+        }
+      },
+      "additionalProperties": false
+    },
+    "session": {
+      "type": "string",
+      "description": "会话 id（断开重连缺口判定基线的键；仅首次生效；建议 <token-id>/<实例>）"
+    },
+    "last_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "客户端最后收到的 seq（重连/同连接缺口上报；触发 gap 判定与补发）"
+    },
+    "channel": {
+      "type": "string",
+      "description": "通道过滤（additive）：本连接只收 data.channel 等值帧；显式给出时压过 hello.md_source 偏好，此时 bar 帧不投递（通道过滤只作用于 tick，语义与 12-13 引入时一致）"
+    }
+  }
+}

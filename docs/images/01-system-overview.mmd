@@ -1,0 +1,16 @@
+%% 图 1：系统全景与开闭源边界（README 首屏图）
+%% 图例：绿色 = 本仓开源；灰色 = 闭源产品（免费使用，不开源）
+flowchart LR
+  subgraph PC["你的机器"]
+    S["你的策略进程<br/>powerquant SDK（开源 · 本仓）"]
+    D["PowerQuant 桌面端<br/>（闭源 · 免费下载）"]
+  end
+  B["期货公司柜台（CTP）"]
+  M["行情源"]
+  S -- "REST + WebSocket<br/>127.0.0.1:9600" --> D
+  D <--> B
+  D <--> M
+  classDef oss fill:#e6f4ea,stroke:#2da44e,color:#1a7f37,stroke-width:2px;
+  classDef closed fill:#f6f8fa,stroke:#8c959f,color:#57606a;
+  class S oss;
+  class D,B,M closed;

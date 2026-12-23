@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.rsp.json",
+  "title": "应答信封 v1（服务端 → 客户端）",
+  "type": "object",
+  "required": ["v", "type", "req_id", "cmd", "ok"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "rsp" },
+    "req_id": { "type": "string" },
+    "cmd": { "type": "string" },
+    "ok": { "type": "boolean", "description": "成功形状 = ok+data（error 置 None）；失败 = ok=false+error（data 置 None）；互斥由构造器保证" },
+    "data": { "type": "object" },
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": ["unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist", "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid", "unauthorized", "forbidden"],
+          "description": "错误码词表（additive-only；上游新增码在旧消费方落 unknown 兜底）"
+        },
+        "message": { "type": "string", "description": "错误文案。契约 v2.0：以 [ws_command_removed] 起头且 code=malformed = WS 连接上收到非会话命令（命令未分派，请改走 POST /api/v1/cmd）" },
+        "suggestion": { "type": "string", "description": "可执行处置建议（无则不带该键，additive 纪律）" }
+      }
+    }
+  }
+}

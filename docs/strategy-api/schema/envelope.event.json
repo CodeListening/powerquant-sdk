@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.event.json",
+  "title": "事件信封 v1（服务端 → 客户端，订阅制扇出）",
+  "type": "object",
+  "required": ["v", "type", "topic", "ts", "seq", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "event" },
+    "topic": {
+      "type": "string",
+      "pattern": "^(?:(fut|stock|idx|fund|opt|cont|combo)\\.(tick|bar):[^:*]+(:[^:*]+)?|(order|trade|position|account):[^:*]+)$",
+      "description": "市场形 {asset}.{kind}:{symbol}[:{period}]（kind=tick/bar）；交易/账户形 {kind}:{symbol|account}（kind=order/trade/position/account，单段 head 无 asset 前缀，rest 恰 1 段无 period）；旧形 {asset}.order:... 拒收；通配 * 只允许订阅面最后一段整段"
+    },
+    "ts": { "type": "integer", "description": "epoch 毫秒；行情/回报 = 数据源时刻，非数据事件 = 本机接收时刻" },
+    "seq": { "type": "integer", "minimum": 1, "description": "per-connection（声明 session 后归属 session）单调序号；客户端检测空洞按断线纪律处置" },
+    "data": { "type": "object" },
+    "replay": { "type": "boolean", "description": "回放标记：实时帧不带该键，补发帧 replay=true（additive）" }
+  }
+}

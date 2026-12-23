@@ -1,0 +1,30 @@
+%% 图 4：幂等下单时序（每张订单必经风控，分歧窗口按键对账，绝不自动补发）
+sequenceDiagram
+  autonumber
+  participant S as 你的策略
+  participant SDK as powerquant SDK
+  participant D as 桌面端命令核（风控必经）
+  participant B as 期货公司柜台
+  S->>SDK: place_order(client_order_id=...)
+  SDK->>SDK: 一致性守卫（consistent=false 直接拒 InconsistentStateError）
+  SDK->>D: POST /api/v1/cmd place_order（幂等键必带，Bearer 鉴权）
+  D->>D: 风控全闸（每张订单必经，无旁路）
+  alt 风控拒
+    D-->>SDK: ok=false，code=risk_rejected，message 以 [gate] 起头
+    SDK-->>S: 抛 PlaceOrderError（按 code 分流，不解析文案）
+  else 受理
+    D->>B: 发单
+    B-->>D: 柜台受理
+    D-->>SDK: ok=true（order_ref / state=accepted / deduped? / source）
+    SDK-->>S: PlaceReceipt（受理 ≠ 成交，终态看 on_order / on_trade）
+  else 回执超时 / 通道关闭（分歧窗口）
+    SDK->>D: get_order_by_client_id（按幂等键对账，用真实下单账户）
+    alt 已受理
+      D-->>SDK: 查到原单
+      SDK-->>S: reconciled = true（同一笔单，无需补发）
+    else 仍未知
+      D-->>SDK: 查不到 / 对账超时
+      SDK-->>S: 抛 UnknownOutcome（绝不自动补发第二笔）
+    end
+  end
+  Note over S,B: 同键重试恒安全：柜台按（账户 + 幂等键）去重，deduped=true 出声

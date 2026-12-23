@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "order.json",
+  "title": "订单行（order:<合约> 事件 payload 与 get_orders 行同源）",
+  "type": "object",
+  "required": ["order_id", "inst", "direction", "offset", "order_type", "price", "volume", "status", "source", "channel", "ts"],
+  "properties": {
+    "order_id": { "type": "string", "description": "全局唯一 = <channel>:<account>:<session>-<ref>" },
+    "order_ref": { "type": "string", "description": "服务侧短引用（引擎发号 order_ref）" },
+    "account": { "type": "string" },
+    "inst": { "type": "string", "description": "canonical 合约符号" },
+    "direction": { "enum": ["buy", "sell"] },
+    "offset": { "enum": ["open", "close", "close_today", "close_yesterday"] },
+    "order_type": { "enum": ["gfd", "fak", "fok", "market"] },
+    "price": { "type": "number" },
+    "volume": { "type": "integer", "minimum": 1 },
+    "traded_volume": { "type": "integer", "minimum": 0, "description": "已成交手数（以 trade 流累计为准）" },
+    "avg_trade_price": { "type": ["number", "null"] },
+    "status": {
+      "enum": ["signal", "risk_pass", "risk_rejected", "submitted", "reported", "filled", "cancelled", "rejected", "unknown"],
+      "description": "canonical 状态机；终态 = filled/cancelled/rejected/risk_rejected；非法迁移拒收"
+    },
+    "source": { "type": "string", "description": "服务端绑定来源 token（strategy:<token-id> | ai | manual | plugin:<id>；旧形 strategy:<id>@<hash8> 只读兼容）" },
+    "channel": { "type": "string" },
+    "ts": { "type": "integer", "description": "epoch 毫秒（委托时刻）" },
+    "cause": { "type": "string", "description": "终态 cause（cancelled/rejected 带）" },
+    "dry_run": { "type": "boolean", "description": "dry_run 判据锚定 dry_run=true（实时帧不带该键）" },
+    "client_order_id": { "type": "string", "description": "客户端幂等键回显（网关 echo 后回流）" }
+  }
+}

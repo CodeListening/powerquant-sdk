@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "place_order.rsp.json",
+  "title": "place_order 受理应答 data（受理 ≠ 成交）",
+  "type": "object",
+  "required": ["accepted", "order_ref", "state", "source"],
+  "properties": {
+    "accepted": { "type": "boolean", "const": true },
+    "order_ref": { "type": "string", "description": "服务侧短引用（<account>/<yyyymmdd>/<seq:06>）；同幂等键重试恒同值" },
+    "client_order_id": { "type": ["string", "null"], "description": "幂等键回显（未传 = null）" },
+    "state": { "enum": ["accepted"], "description": "受理状态；终态以 order:* / trade:* 事件与查询为准" },
+    "source": { "type": "string", "description": "服务端绑定的来源 token（strategy:<token-id> | plugin:<id> | manual；旧形 strategy:<id>@<hash8> 只读兼容）" },
+    "deduped": { "type": "boolean", "description": "幂等命中出声（additive；仅重放路径出现）" },
+    "source_self_report": { "type": "string", "description": "伪报告警（additive；显式传 source 时出现——已改绑服务端身份，后续版本拒收）" },
+    "note": { "type": "string" }
+  }
+}

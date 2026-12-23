@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PowerQuant 原生 WebSocket 示例（hello / subscribe 收 tick）</title>
+<!--
+前置条件与说明：
+1. 桌面端已在运行，本机服务默认 http://127.0.0.1:9600，WS 地址 ws://127.0.0.1:9600/ws。
+2. 本页不用 SDK，用浏览器原生 WebSocket 裸接，演示会话四命令里的 hello + subscribe 与事件接收：
+   - 信封 v1：请求 `{v:1, req_id, cmd, params}`；应答 `{v:1, type:"rsp", ...}`；事件 `{v:1, type:"event", topic, ts, seq, data}`；
+   - `hello` params：`{md_source?, manifest?}`（不声明身份）；`subscribe` params：`topics`（整体替换）+ `session` + 可选 `filter{account?,asset?,kind?}`。
+3. 鉴权恒开（含 loopback，无免鉴权通道）：必须填 Token；浏览器不能设 WS 握手头，
+   改用 WS 子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（本页用
+   `new WebSocket(url, protocols)` 报价；token 只留页面内存，不写 localStorage/sessionStorage、不打印）。
+   远程部署（非 loopback）：必须 wss/TLS + 受控代理，代理不得记录该子协议头；URL 不得带 token
+   （?token= 已不被服务端接受，且会进代理/访问日志 = 长效凭证泄漏）。
+4. 跨源无需 CORS（WebSocket 不受同源策略限制），但本页是静态文件，建议以 http:// 静态服务打开。
+5. 正交规则：**下单 / 撤单 / 查询等命令一律走 REST `POST /api/v1/cmd`（信封同形）+ 既有 GET 面**；
+   WS 只承载 `hello` / `subscribe` / `unsubscribe` / `ping` 与事件推送。在 WS 上发 `place_order` 等命令
+   会被服务端拒（`malformed`，message 以 `[ws_command_removed]` 开头），命令不分派、无副作用。
+-->
+<style>
+  :root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  body { margin: 0; background: #0f172a; color: #e2e8f0; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 16px; background: #1e293b; border-bottom: 1px solid #334155; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  label { font-size: 12px; color: #94a3b8; display: flex; gap: 6px; align-items: center; }
+  input, button { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; }
+  button { cursor: pointer; background: #0e7490; border-color: #0e7490; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { font-size: 13px; color: #94a3b8; }
+  #status.ok { color: #4ade80; } #status.err { color: #f87171; }
+  main { display: grid; grid-template-columns: 360px 1fr; gap: 12px; padding: 12px 16px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: #7dd3fc; }
+  pre { margin: 0; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  #tick { font-size: 12px; line-height: 1.7; }
+  .scroll { max-height: 62vh; overflow: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>原生 WebSocket 裸接示例</h1>
+  <label>WS URL <input id="wsUrl" value="ws://127.0.0.1:9600/ws" size="28" /></label>
+  <label>Token（只留内存） <input id="token" type="password" autocomplete="off" placeholder="填凭证 Token（鉴权恒开）" size="16" /></label>
+  <label>合约 <input id="symbol" value="rb2701.SHFE" size="15" /></label>
+  <button id="connectBtn">连接并订阅</button>
+  <button id="disconnectBtn" disabled>断开</button>
+  <span id="status">未连接</span>
+</header>
+<main>
+  <section>
+    <h2>最新 tick</h2>
+    <div id="tick">尚未收到行情</div>
+    <div class="hint" style="font-size:12px;color:#64748b;margin-top:8px;">只读演示：只发 hello / subscribe / ping；下单等命令请走 REST POST /api/v1/cmd。</div>
+  </section>
+  <section>
+    <h2>帧日志（最近 100 条）</h2>
+    <div class="scroll"><pre id="log"></pre></div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = { ws: null, pingTimer: null, seq: 0, lines: [] };
+  const sessionId = "web-ws-demo/page-1";
+
+  function b64urlNoPad(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function setStatus(text, kind) {
+    const el = $("status");
+    el.textContent = text;
+    el.className = kind || "";
+  }
+
+  function nextReqId() {
+    state.seq += 1;
+    return "web-" + state.seq;
+  }
+
+  function log(text) {
+    state.lines.unshift(text);
+    if (state.lines.length > 100) state.lines.length = 100;
+    $("log").textContent = state.lines.join("\n");
+  }
+
+  function send(cmd, params) {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ v: 1, req_id: nextReqId(), cmd, params }));
+  }
+
+  function onFrame(raw) {
+    let frame;
+    try { frame = JSON.parse(raw); } catch { log("非 JSON 帧：" + String(raw).slice(0, 200)); return; }
+    if (!frame || frame.v !== 1) { log("未知信封：" + String(raw).slice(0, 200)); return; }
+    if (frame.type === "rsp") {
+      if (frame.req_id === "-" && frame.cmd === "ping") return; // 服务端心跳帧，不刷屏
+      log(`<= rsp cmd=${frame.cmd} ok=${frame.ok}` + (frame.ok ? "" : ` error=${JSON.stringify(frame.error)}`));
+      if (frame.cmd === "hello") {
+        if (!frame.ok) { setStatus("hello 失败", "err"); return; }
+        send("subscribe", { topics: [`fut.tick:${$("symbol").value.trim()}`], session: sessionId });
+      } else if (frame.cmd === "subscribe") {
+        if (!frame.ok) { setStatus("subscribe 失败", "err"); return; }
+        setStatus("已订阅，等待 tick…", "ok");
+      }
+      return;
+    }
+    if (frame.type === "event") {
+      if (typeof frame.topic === "string" && frame.topic.indexOf("fut.tick:") === 0) {
+        const d = frame.data || {};
+        $("tick").textContent = JSON.stringify({
+          symbol: d.symbol, last: d.last, bid_price1: d.bid_price1, ask_price1: d.ask_price1,
+          volume: d.volume, ts: d.ts,
+        }, null, 2);
+        log(`<= event ${frame.topic} seq=${frame.seq}` + (frame.replay ? " (replay)" : ""));
+      } else {
+        log(`<= event ${frame.topic} seq=${frame.seq}`);
+      }
+    }
+  }
+
+  function connect() {
+    disconnect();
+    const token = $("token").value.trim();
+    if (!token) { setStatus("请填写 Token（鉴权恒开）", "err"); return; }
+    const url = $("wsUrl").value.trim();
+    if (!url) { setStatus("请填写 WS URL", "err"); return; }
+    // WS 鉴权走子协议：pq.v1, pq-token.<base64url(token)>（URL 不再拼 token）
+    const protocols = ["pq.v1", "pq-token." + b64urlNoPad(token)];
+    setStatus("连接中…");
+    let ws;
+    try { ws = new WebSocket(url, protocols); } catch (err) { setStatus("创建 WebSocket 失败：" + err, "err"); return; }
+    state.ws = ws;
+
+    ws.onopen = () => {
+      log("=> WS 已连接（subprotocol=" + ws.protocol + "）");
+      setStatus("已连接，hello…");
+      // hello 不声明身份：只带 md_source（缺省不带）
+      send("hello", {});
+      state.pingTimer = setInterval(() => send("ping", {}), 20000);
+    };
+    ws.onmessage = (ev) => onFrame(String(ev.data));
+    ws.onerror = () => { log("WS 错误"); setStatus("连接错误", "err"); };
+    ws.onclose = () => {
+      if (state.ws === ws) { state.ws = null; }
+      if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
+      $("connectBtn").disabled = false;
+      $("disconnectBtn").disabled = true;
+      setStatus("已断开");
+    };
+    $("connectBtn").disabled = true;
+    $("disconnectBtn").disabled = false;
+  }
+
+  function disconnect() {
+    const ws = state.ws;
+    state.ws = null;
+    if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
+    if (ws) { try { ws.close(); } catch { /* 忽略关闭异常 */ } }
+  }
+
+  $("connectBtn").addEventListener("click", connect);
+  $("disconnectBtn").addEventListener("click", disconnect);
+})();
+</script>
+</body>
+</html>

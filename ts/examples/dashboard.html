@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PowerQuant 监控大屏示例（TS SDK · REST 命令 + WS 事件）</title>
+<!--
+前置条件（按顺序）：
+1. 先构建 TS SDK（在 ts/ 目录）：npm install --no-save typescript && npm run build
+   （生成 ../dist/index.js；本页通过相对路径 `../dist/index.js` 导入 PQClient，页面本身零构建）。
+2. 启动 PowerQuant 桌面端，本机服务默认 http://127.0.0.1:9600（WS 自动推导为 ws://127.0.0.1:9600/ws）。
+3. 页面与桌面端不同源，须在服务端设置 api.cors_origins 放行本页 origin（精确 origin，含协议+主机+端口，
+   无尾斜杠、禁 *），例如在 settings.json 配 "api": { "cors_origins": ["http://127.0.0.1:8080"] }，
+   或用 settings_set / 设置界面写入后重启/热更生效。
+4. 用静态 HTTP 服务打开本页（不能 file://，ES module 导入受浏览器同源限制）：
+   cd ts && python -m http.server 8080
+   浏览器访问 http://127.0.0.1:8080/examples/dashboard.html。
+5. 鉴权恒开（含 127.0.0.1，无免鉴权通道）：必须在页面表单填写凭证 Token。
+   本页只做只读订阅与 GET 查询，建议用 readonly 凭证明文。
+   表单里的 token 只存在于页面内存：不写 localStorage/sessionStorage/cookie、不打印日志、不回显到地址栏。
+   SDK 自动走 REST Authorization: Bearer 与 WS 握手子协议 pq.v1, pq-token.<base64url(token)>。
+   远程部署（非 loopback）：必须 wss/TLS + 受控代理，且代理不得记录该子协议头；
+   URL 一律不得携带 token（?token= 已不被服务端接受，且会进代理/访问日志 = 长效凭证泄漏）。
+-->
+<style>
+  :root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  body { margin: 0; background: #0f172a; color: #e2e8f0; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 16px; background: #1e293b; border-bottom: 1px solid #334155; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  label { font-size: 12px; color: #94a3b8; display: flex; gap: 6px; align-items: center; }
+  input, button { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; }
+  button { cursor: pointer; background: #0e7490; border-color: #0e7490; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { font-size: 13px; color: #94a3b8; }
+  #status.ok { color: #4ade80; } #status.err { color: #f87171; }
+  main { display: grid; grid-template-columns: 1fr 380px; gap: 12px; padding: 12px 16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: #7dd3fc; letter-spacing: .5px; }
+  .scroll { max-height: 60vh; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 3px 6px; border-bottom: 1px solid #334155; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { position: sticky; top: 0; background: #1e293b; color: #94a3b8; }
+  pre { margin: 0; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  .hint { font-size: 12px; color: #64748b; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PowerQuant 监控大屏（TS SDK）</h1>
+  <label>baseUrl <input id="baseUrl" value="http://127.0.0.1:9600" size="24" /></label>
+  <label>Token（只留内存） <input id="token" type="password" autocomplete="off" placeholder="填凭证 Token（鉴权恒开）" size="20" /></label>
+  <button id="connectBtn">连接</button>
+  <button id="disconnectBtn" disabled>断开</button>
+  <span id="status">未连接</span>
+</header>
+<main>
+  <section>
+    <h2>行情 Tick 滚动（fut.tick:*）</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>合约</th><th>最新价</th><th>买一</th><th>卖一</th><th>成交量</th><th>时间</th></tr></thead>
+        <tbody id="tickBody"></tbody>
+      </table>
+    </div>
+    <div class="hint">最多保留最近 60 条；行情由 WS 事件流推送，命令/查询走 REST。</div>
+  </section>
+  <section>
+    <h2>账户状态（GET /api/v1/accounts + account:*）</h2>
+    <div id="accountBox" class="scroll"><pre>尚未连接</pre></div>
+    <div class="hint" id="consistency">一致性：—</div>
+  </section>
+</main>
+<script type="module">
+import { PQClient } from "../dist/index.js";
+
+const $ = (id) => document.getElementById(id);
+const state = { client: null, ticks: [], accounts: [], token: "" };
+
+function setStatus(text, kind = "") {
+  const el = $("status");
+  el.textContent = text;
+  el.className = kind;
+}
+
+function renderTicks() {
+  const body = $("tickBody");
+  body.replaceChildren();
+  for (const t of state.ticks) {
+    const tr = document.createElement("tr");
+    const cells = [
+      t.symbol ?? "",
+      t.last ?? "",
+      t.bid_price1 ?? "",
+      t.ask_price1 ?? "",
+      t.volume ?? "",
+      t.ts ? new Date(Number(t.ts)).toLocaleTimeString() : "",
+    ];
+    for (const c of cells) {
+      const td = document.createElement("td");
+      td.textContent = String(c);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+
+function renderAccounts() {
+  const box = $("accountBox");
+  const pre = document.createElement("pre");
+  pre.textContent = state.accounts.length
+    ? JSON.stringify(state.accounts, null, 2)
+    : "暂无账户数据（REST 查询为空或尚未返回）";
+  box.replaceChildren(pre);
+}
+
+function pushTick(tick) {
+  state.ticks.unshift(tick);
+  if (state.ticks.length > 60) state.ticks.length = 60;
+  renderTicks();
+}
+
+function upsertAccount(row) {
+  if (!row || typeof row !== "object") return;
+  const idx = state.accounts.findIndex((a) => a.account != null && a.account === row.account);
+  if (idx >= 0) state.accounts[idx] = { ...state.accounts[idx], ...row };
+  else state.accounts.push(row);
+  renderAccounts();
+}
+
+async function disconnect() {
+  const c = state.client;
+  state.client = null;
+  if (c) {
+    try { await c.close(); } catch { /* 关闭收尾失败不影响界面 */ }
+  }
+  $("connectBtn").disabled = false;
+  $("disconnectBtn").disabled = true;
+  $("consistency").textContent = "一致性：—";
+  setStatus("已断开");
+}
+
+async function connect() {
+  const baseUrl = $("baseUrl").value.trim();
+  const token = $("token").value.trim(); // 仅存页面内存，不落盘、不写日志
+  if (!baseUrl) { setStatus("请填写 baseUrl", "err"); return; }
+  if (!token) { setStatus("请填写 Token（鉴权恒开）", "err"); return; }
+  await disconnect();
+  setStatus("连接中…");
+
+  const client = new PQClient({
+    baseUrl,
+    token, // REST Authorization: Bearer + WS 子协议 pq.v1, pq-token.<base64url(token)>
+    session: "web-dashboard/page-1",
+  });
+  state.client = client;
+
+  client.addEventHandler((ev) => {
+    if (ev.topic.startsWith("fut.tick:")) pushTick({ symbol: ev.topic.slice("fut.tick:".length), ...ev.data });
+    else if (ev.topic.startsWith("account:")) {
+      const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+      upsertAccount(data.account ? data : { account: ev.topic.slice("account:".length), ...data });
+    }
+  });
+  client.addStateHandler((ok) => {
+    $("consistency").textContent = `一致性：${ok ? "一致（允许下单）" : "不一致（禁止下单）"}`;
+  });
+
+  try {
+    await client.connect(["fut.tick:*", "account:*"]); // WS 只做 hello/subscribe 与事件接收
+    if (state.client !== client) return;
+    $("connectBtn").disabled = true;
+    $("disconnectBtn").disabled = false;
+    setStatus("已连接", "ok");
+    const accounts = await client.getAccounts(); // 命令/查询走 REST
+    if (state.client !== client) return;
+    state.accounts = Array.isArray(accounts) ? accounts : [];
+    renderAccounts();
+  } catch (err) {
+    if (state.client !== client) return;
+    setStatus(`连接失败：${err?.code ? "[" + err.code + "] " : ""}${err?.message ?? err}`, "err");
+    await disconnect();
+  }
+}
+
+$("connectBtn").addEventListener("click", () => { void connect(); });
+$("disconnectBtn").addEventListener("click", () => { void disconnect(); });
+</script>
+</body>
+</html>
