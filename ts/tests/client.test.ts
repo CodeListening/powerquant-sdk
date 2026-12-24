@@ -335,6 +335,52 @@ test("getOrders 可选 source 透传服务端过滤参数（缺省不带）", as
   client.close();
 });
 
+test("kline 参数形：limit 缺省 100 / 位置参 / null|undefined 省略 / begin_date/end_date / 校验", async () => {
+  const { client, calls } = await ready();
+  const klineCalls = () => calls.filter((c) => c.url.includes("/api/v1/kline"));
+  const lastKline = () => new URL(klineCalls().pop()!.url);
+  await client.kline("au2612.SHFE");
+  let u = lastKline();
+  assert.equal(u.searchParams.get("symbol"), "au2612.SHFE");
+  assert.equal(u.searchParams.get("period"), "M1");
+  assert.equal(u.searchParams.get("limit"), "100");
+  assert.equal(u.searchParams.has("source"), false);
+  assert.equal(u.searchParams.has("begin_date"), false);
+  assert.equal(u.searchParams.has("end_date"), false);
+  // 位置参：第 3=limit、第 4=source、第 5/6=beginDate/endDate（wire begin_date/end_date）
+  await client.kline("au2612.SHFE", "M5", 50, "official", 1000, 2000);
+  u = lastKline();
+  assert.equal(u.searchParams.get("period"), "M5");
+  assert.equal(u.searchParams.get("limit"), "50");
+  assert.equal(u.searchParams.get("source"), "official");
+  assert.equal(u.searchParams.get("begin_date"), "1000");
+  assert.equal(u.searchParams.get("end_date"), "2000");
+  assert.equal(u.searchParams.has("count"), false);
+  // limit=null / 显式 undefined → 省略 limit 键（不截断）
+  await client.kline("au2612.SHFE", "M1", null);
+  assert.equal(lastKline().searchParams.has("limit"), false);
+  await client.kline("au2612.SHFE", "M1", undefined);
+  assert.equal(lastKline().searchParams.has("limit"), false);
+  // beginDate/endDate 只给一边
+  await client.kline("au2612.SHFE", "M1", 100, undefined, 1234);
+  u = lastKline();
+  assert.equal(u.searchParams.get("begin_date"), "1234");
+  assert.equal(u.searchParams.has("end_date"), false);
+  // 违规先拒且不发网络（PQError）
+  const before = klineCalls().length;
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(() => client.kline("au2612.SHFE", "M1", bad), PQError);
+  }
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    await assert.rejects(() => client.kline("au2612.SHFE", "M1", 10, undefined, bad), PQError);
+    await assert.rejects(() => client.kline("au2612.SHFE", "M1", 10, undefined, 0, bad), PQError);
+  }
+  await assert.rejects(() => client.kline("au2612.SHFE", "M1", 10, undefined, 2000, 1000), PQError);
+  await assert.rejects(() => client.kline("au2612.SHFE", "M1", 10, "bogus"), PQError);
+  assert.equal(klineCalls().length, before);
+  client.close();
+});
+
 test("request() 缺省 REST；transport=ws 仅四个连接命令", async () => {
   const { client, calls } = await ready();
   await client.request("get_strategies", {});

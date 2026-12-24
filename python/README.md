@@ -111,7 +111,7 @@ if __name__ == "__main__":
 | 风控语义 | 拒单抛 `PlaceOrderError(code="risk_rejected")`，message 保留 `[gate] reason` 形态 |
 | 错误层次 | `CommandError` 基类（通用命令失败）；`PlaceOrderError` 订单专用；`GateDenied` REST 401/403 |
 | 心跳 | 服务端心跳帧自动忽略并刷新静默计时；入站帧静默超过 `ping_timeout` 判死重连（`0` 关闭，缺省 30s） |
-| 行情选源 | 策略类属性 `md_source`（缺省不带 → 服务端设置默认；显式 `auto`/`local`/`official`，非法值连接前拒）；`client.kline(..., source=...)` 透传历史查询 `source`；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
+| 行情选源 | 策略类属性 `md_source`（缺省不带 → 服务端设置默认；显式 `auto`/`local`/`official`，非法值连接前拒）；`client.kline(..., limit=100, source=..., begin_date=..., end_date=...)` 透传历史查询参数（`limit=None` 省略键不截断；`count` 为弃用别名，与 `limit` 同传 `ValueError`；空结果 `ok` 空页 `bars: []`）；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
 | Token 管理（admin） | `client.create_token(id, name=..., permission=..., token=...)` / `get_tokens()` / `update_token(id, ...)` / `get_token_secret(id)`（明文唯一出声面，命令 `token_secret_get`）/ `revoke_token(id)` / `delete_token(id)`（物理删除、不留墓碑、id 可复用） |
 
 ## 交易自动登录后的常态

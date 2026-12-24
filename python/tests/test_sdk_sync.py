@@ -98,7 +98,7 @@ async def test_invalid_md_source_rejected_before_hello(monkeypatch) -> None:
 
 
 async def test_kline_source_param_shape() -> None:
-    """kline：缺省不带 source；显式值透传；词表外客户端拒。"""
+    """kline：缺省 limit=100、不带 source；显式值透传；词表外客户端拒。"""
     client = PQClient(ClientConfig(ws_url="ws://127.0.0.1:1/ws"))
     seen: list[tuple[str, dict]] = []
 
@@ -110,7 +110,7 @@ async def test_kline_source_param_shape() -> None:
     await client.kline("au2612.SHFE")
     assert seen[-1] == (
         "/api/v1/kline",
-        {"symbol": "au2612.SHFE", "period": "M1", "count": "100"},
+        {"symbol": "au2612.SHFE", "period": "M1", "limit": "100"},
     )
     assert "source" not in seen[-1][1]
     for src in ("auto", "local", "official"):
@@ -118,11 +118,70 @@ async def test_kline_source_param_shape() -> None:
         assert seen[-1][1] == {
             "symbol": "au2612.SHFE",
             "period": "M5",
-            "count": "50",
+            "limit": "50",
             "source": src,
         }
     with pytest.raises(ValueError, match="source"):
         await client.kline("au2612.SHFE", source="bogus")
+    await client.close()
+
+
+async def test_kline_range_params_and_validation() -> None:
+    """kline 新参数形：位置 limit / count 弃用别名 / begin-end 半开区间 / 本地校验。"""
+    client = PQClient(ClientConfig(ws_url="ws://127.0.0.1:1/ws"))
+    seen: list[dict] = []
+
+    async def fake_rest_get(path: str, params=None):
+        seen.append(dict(params or {}))
+        return {"bars": [], "actual_begin_ts": None, "actual_end_ts": None}
+
+    client.rest_get = fake_rest_get  # type: ignore[method-assign]
+    # 位置参数第 3 位 = limit（旧调用语义不变）
+    await client.kline("au2612.SHFE", "M5", 50)
+    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M5", "limit": "50"}
+    # 缺省 limit=100
+    await client.kline("au2612.SHFE")
+    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1", "limit": "100"}
+    # count 弃用别名 → 映射为 limit（wire 无 count 键）
+    await client.kline("au2612.SHFE", count=25)
+    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1", "limit": "25"}
+    assert "count" not in seen[-1]
+    # count 与显式 limit 同传拒（含显式 limit=100，不能按默认值硬判）
+    for kwargs in ({"limit": 50, "count": 50}, {"limit": 100, "count": 5}, {"limit": None, "count": 5}):
+        with pytest.raises(ValueError, match="count"):
+            await client.kline("au2612.SHFE", **kwargs)
+    # limit=None 省略 limit 键（不截断）
+    await client.kline("au2612.SHFE", limit=None)
+    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1"}
+    assert "limit" not in seen[-1]
+    # begin_date/end_date 给值才进参数
+    await client.kline("au2612.SHFE", begin_date=1000, end_date=2000)
+    assert seen[-1] == {
+        "symbol": "au2612.SHFE",
+        "period": "M1",
+        "limit": "100",
+        "begin_date": "1000",
+        "end_date": "2000",
+    }
+    await client.kline("au2612.SHFE", begin_date=1000)
+    assert seen[-1]["begin_date"] == "1000" and "end_date" not in seen[-1]
+    await client.kline("au2612.SHFE", end_date=2000)
+    assert seen[-1]["end_date"] == "2000" and "begin_date" not in seen[-1]
+    # 非法 limit/count 本地拒（bool 不是整数）
+    for bad in (0, -1, True, False, 1.5, "5"):
+        with pytest.raises(ValueError, match="limit"):
+            await client.kline("au2612.SHFE", limit=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="count"):
+            await client.kline("au2612.SHFE", count=bad)  # type: ignore[arg-type]
+    # 非法 begin_date/end_date 与 begin>end 本地拒
+    for bad in (-1, True, False, 1.5, "1000"):
+        with pytest.raises(ValueError, match="begin_date"):
+            await client.kline("au2612.SHFE", begin_date=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="end_date"):
+            await client.kline("au2612.SHFE", end_date=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="begin_date"):
+        await client.kline("au2612.SHFE", begin_date=2000, end_date=1000)
+    assert len(seen) == 7  # 以上被拒调用均未发请求
     await client.close()
 
 

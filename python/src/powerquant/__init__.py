@@ -1,11 +1,13 @@
 """powerquant —— PowerQuant Strategy SDK。
 
-连接 / 订阅 / 幂等下单 / 断线恢复的官方范式层（0.4.0）：
+连接 / 订阅 / 幂等下单 / 断线恢复的官方范式层（0.5.0）：
 - :class:`PQClient` —— REST 命令 + WS 事件流客户端（0.2.0 起 REST-first）
   0.3.0 BREAKING：身份=token id；WS 子协议鉴权；REST 恒带 Bearer；hello 只发
   md_source；subscribe 支持 filter；新增 token 管理方法（admin）。
   0.4.0 BREAKING：交易/账户 topic 去 asset 前缀（order:*/trade:*/position:*/account:*）；
   新增 delete_token（token_delete，admin）。
+  0.5.0：kline 改 range 查询（limit/begin_date/end_date；count 弃用别名保留 ≥1 minor）；
+  空结果返回 ok 空页（bars: []，actual_end_ts: null），不再抛 empty。
 
   * 命令（下单/撤单/查询/token 管理）默认走 REST ``POST /api/v1/cmd``；WS 只保留
     hello / subscribe / unsubscribe / ping + 事件接收与补发。
@@ -75,4 +77,4 @@ __all__ = [
     "ws_subprotocols",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

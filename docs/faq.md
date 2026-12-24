@@ -48,7 +48,7 @@ SDK 与桌面端目前均免费使用。如有商业支持需求，请通过仓�
 
 ## 多久发一版？两套 SDK 版本号一致吗？
 
-跟随桌面端版本节奏发布；目前两套 SDK **同版本**（`v0.4.0`，自 `0.3.0` 起统一 tag）。版本政策（SemVer、契约 additive-only、弃用窗口）见 [`versioning.md`](versioning.md)，变更明细见各包 CHANGELOG。
+跟随桌面端版本节奏发布；目前两套 SDK **同版本**（`v0.5.0`，自 `0.3.0` 起统一 tag）。版本政策（SemVer、契约 additive-only、弃用窗口）见 [`versioning.md`](versioning.md)，变更明细见各包 CHANGELOG。
 
 ## 升级 0.4.0 有什么不兼容？重启后幂等状态会丢吗？
 

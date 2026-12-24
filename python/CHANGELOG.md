@@ -2,6 +2,26 @@
 
 版本政策：SemVer；破坏性变更须升 major 或按契约 `v2` 同步，弃用别名至少保留 1 个 minor。
 
+## 0.5.0
+
+### kline range 查询（同步桌面端）
+- `PQClient.kline` 新签名：`kline(symbol, period="M1", limit=100, source=None, *,
+  begin_date=None, end_date=None, count=None)`；wire 改发 `limit`（删 `count`）
+  并按需透传 `begin_date`/`end_date`（epoch ms，半开 `[begin, end)`）。
+- `limit` 缺省仍发 `limit=100`（旧缺省行为不变）；`limit=None` 省略该键（不截断）；
+  正整数校验、`begin_date`/`end_date` 非负整数且 `begin <= end`（bool 不算整数），
+  违规本地抛 `ValueError`。
+- `count` 为**弃用别名**（保留 ≥1 个 minor，见版本政策）：未显式传 `limit` 时映射为
+  `limit` 发送（旧位置调用 `kline(sym, period, count)` 语义不变）；`count` 与 `limit`
+  显式同传抛 `ValueError`。
+- 应答新形：`actual_begin_ts`/`actual_end_ts`（data 与 meta 双份，空为 `null`），删除
+  `count_requested`/`count_returned`/`meta.coverage`；空结果改为 `ok` 空页
+  （`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `null`），不再抛 `empty`。
+- 文档（`docs/api.md`、`docs/guide.md`、`docs/01-行情订阅策略.md`、README、OpenAPI）
+  同步新口径；单测覆盖缺省 limit、位置参、count 别名、同传拒、begin/end 透传、
+  非法参数拒、`limit=None` 省略键；`mock_server` 的 `/api/v1/kline` 应答补
+  `actual_begin_ts`/`actual_end_ts` 与 `meta{gaps,actual_*}`。
+
 ## 0.4.0（BREAKING）
 
 ### Topic 硬切（破坏性）

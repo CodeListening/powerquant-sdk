@@ -4,7 +4,7 @@
 
 **PowerQuant Strategy SDK (Python + TypeScript)** — the connection, authentication, subscription, reconnection-recovery and idempotent-ordering patterns are handled for you, so your strategy code contains only logic.
 
-`MIT License` · `Python ≥ 3.10` · `Node ≥ 18` · Current version `v0.4.0` (both packages in lockstep)
+`MIT License` · `Python ≥ 3.10` · `Node ≥ 18` · Current version `v0.5.0` (both packages in lockstep)
 
 Built for developers writing **futures strategies** on the PowerQuant desktop application: you write the strategy logic; the SDK handles everything between your code and the desktop's local service (REST + WebSocket, default `127.0.0.1:9600`) — and the disconnect discipline is enforced in code, not just documented.
 

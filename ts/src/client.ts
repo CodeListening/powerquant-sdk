@@ -722,10 +722,42 @@ export class PQClient {
     return this.restGet("/api/v1/quote", { symbols });
   }
 
-  async kline(symbol: string, period = "M1", count = 100, source?: string): Promise<Json> {
+  /**
+   * 历史 K 线范围查询（REST GET /api/v1/kline）。
+   * - limit 缺省 100；传 null 或显式 undefined 省略该键（不截断）。
+   * - beginDate / endDate：epoch ms（非负整数，半开 [begin, end)），映射 wire begin_date/end_date；
+   *   给值才进参数，beginDate > endDate 本地拒。
+   * - source 词表 auto/local/official；词表外本地拒。
+   * - 空结果返回 ok 空页（bars: []，actual_begin_ts/actual_end_ts 为 null），不抛 empty。
+   */
+  async kline(
+    symbol: string,
+    period = "M1",
+    limit?: number | null,
+    source?: string,
+    beginDate?: number | null,
+    endDate?: number | null,
+  ): Promise<Json> {
+    // 缺省（未传第 3 参）= 100；显式 undefined/null = 省略 limit 键（不截断）。
+    const lim = arguments.length < 3 ? 100 : limit;
+    if (lim != null && (typeof lim !== "number" || !Number.isInteger(lim) || lim < 1)) {
+      throw new PQError(`limit 须为正整数: ${String(lim)}`);
+    }
+    if (beginDate != null && (typeof beginDate !== "number" || !Number.isInteger(beginDate) || beginDate < 0)) {
+      throw new PQError(`begin_date 须为非负整数 epoch 毫秒: ${String(beginDate)}`);
+    }
+    if (endDate != null && (typeof endDate !== "number" || !Number.isInteger(endDate) || endDate < 0)) {
+      throw new PQError(`end_date 须为非负整数 epoch 毫秒: ${String(endDate)}`);
+    }
+    if (beginDate != null && endDate != null && beginDate > endDate) {
+      throw new PQError(`begin_date 不能晚于 end_date: ${beginDate} > ${endDate}`);
+    }
     if (source && !MD_SOURCES.has(source)) throw new PQError(`source 词表外（auto/local/official）: ${source}`);
-    const params: Record<string, string | number> = { symbol, period, count };
+    const params: Record<string, string | number> = { symbol, period };
+    if (lim != null) params.limit = lim;
     if (source) params.source = source;
+    if (beginDate != null) params.begin_date = beginDate;
+    if (endDate != null) params.end_date = endDate;
     return this.restGet("/api/v1/kline", params);
   }
 }

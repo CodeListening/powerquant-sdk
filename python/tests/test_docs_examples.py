@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_version_single_source_matches_pyproject() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
-    assert m and m.group(1) == powerquant.__version__ == "0.4.0"
+    assert m and m.group(1) == powerquant.__version__ == "0.5.0"
 
 
 def test_py_typed_marker_and_changelog() -> None:

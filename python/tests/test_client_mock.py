@@ -746,6 +746,8 @@ async def test_query_wrappers_cover_server_surface() -> None:
         assert (await client.quote("rb2705.SHFE"))["quotes"][0]["last"] == 3200.0
         kl = await client.kline("rb2705.SHFE", "M5", 50, source="official")
         assert kl["bars"]
+        assert kl["actual_end_ts"] == 1
+        assert kl["meta"]["gaps"] == [] and kl["meta"]["actual_end_ts"] == 1
         # 查询均走 REST GET / cmd
         last_kline = [
             r for r in server.rest_requests if r["method"] == "GET" and r["path"] == "/api/v1/kline"
@@ -753,7 +755,7 @@ async def test_query_wrappers_cover_server_surface() -> None:
         assert last_kline["params"] == {
             "symbol": "rb2705.SHFE",
             "period": "M5",
-            "count": "50",
+            "limit": "50",
             "source": "official",
         }
         # get_order_by_client_id 用真实 account

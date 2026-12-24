@@ -126,11 +126,14 @@ class OfficialOnly(Strategy):
   未带）；hello 应答不回显偏好。bar 的 `extra.src`（`local`/`seed`/`server`）供核验。
 - 非行情帧不受选源约束；偏好随会话承继，缺口续传同 §3。
 
-历史查询 `self.client.kline(symbol, period="M1", count=100, source=None)`（REST
-`/api/v1/kline`、`/api/v1/latest_bar` 同名查询参数；SDK 无 `latest_bar` 便捷封装，
-用 `rest_get`）：缺省不带 = `auto`（本地优先回源链）；`official` = 只查服务器
+历史查询 `self.client.kline(symbol, period="M1", limit=100, source=None, *, begin_date=None, end_date=None, count=None)`（REST
+`/api/v1/kline`；`limit` 缺省 100、`None` 省略键 = 不截断；`begin_date`/`end_date`
+为 epoch 毫秒半开区间 `[begin, end)`；旧 `count` 为弃用别名，≥1 minor，与 `limit`
+显式同传抛 `ValueError`；`/api/v1/latest_bar` 用 `rest_get` 带同名参数，SDK 无
+`latest_bar` 便捷封装）：`source` 缺省不带 = `auto`（本地优先回源链）；`official` = 只查服务器
 （不读本地窗，未连接 = 缺口如实 + 提示）；`local` = 只读本地窗与叠加根，不触发回源。
-`meta.source`（`memory`/`server`/`mixed`）语义不变；词表外客户端 `ValueError`。
+`meta.source`（`memory`/`server`/`mixed`）语义不变；词表外客户端 `ValueError`；
+无 bar 返回 `ok` 空页（`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `None`），不再抛 `empty`。
 详见 `docs/01-行情订阅策略.md` §7。
 
 ## 6. 示例

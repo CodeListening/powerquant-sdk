@@ -70,11 +70,16 @@ paths:
 
   /api/v1/kline:
     get:
-      summary: 近 N 根 final bar（升序；聚合窗上界如实出声 count_returned）
+      summary: 范围查询 final bar（升序；半开 [begin_date, end_date)；limit 尾部截断，省略不截断；空结果 ok 空页 bars:[] 且 actual_begin_ts/actual_end_ts 为 null）
       parameters:
         - { name: symbol, in: query, required: true, schema: { type: string, examples: ["au2612.SHFE"] } }
         - { name: period, in: query, schema: { type: string, default: M1, examples: ["M1", "5m", "1h", "1d"] } }
-        - { name: count, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1 },
+            description: "正整数；只做尾部截断，省略 = 不截断（服务端不设 cap）。SDK kline 缺省发送 limit=100，显式 None 则省略该键" }
+        - { name: begin_date, in: query, schema: { type: integer, minimum: 0 },
+            description: "epoch 毫秒（非负整数，含）；省略 = 不设下界" }
+        - { name: end_date, in: query, schema: { type: integer, minimum: 0 },
+            description: "epoch 毫秒（非负整数，不含）；省略 = 上界至当前；begin_date > end_date 为 malformed" }
         - { name: source, in: query, schema: { type: string, enum: [auto, local, official], default: auto },
             description: "additive：auto=本地优先回源链；official=只查服务器（不读本地窗，行情服务未连接 = 缺口如实 + 提示）；local=只读本地窗与叠加根（不触发回源）。meta.source（memory|server|mixed）语义不变" }
       responses:

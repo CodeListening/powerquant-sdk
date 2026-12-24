@@ -724,7 +724,23 @@ class MockPQServer:
         if path == "/api/v1/quote":
             return {"quotes": list(self.quotes)}
         if path == "/api/v1/kline":
-            return {"bars": list(self.bars), "meta": {"source": "memory"}}
+            bars = list(self.bars)
+            actual_begin = bars[0].get("ts") if bars else None
+            actual_end = bars[-1].get("ts") if bars else None
+            return {
+                "symbol": params.get("symbol", ""),
+                "period": params.get("period", "M1"),
+                "actual_begin_ts": actual_begin,
+                "actual_end_ts": actual_end,
+                "bars": bars,
+                "meta": {
+                    "source": "memory",
+                    "actual_begin_ts": actual_begin,
+                    "actual_end_ts": actual_end,
+                    "gaps": [],
+                    "remote": None,
+                },
+            }
         return {}
 
 

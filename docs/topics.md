@@ -55,7 +55,7 @@ M1  M2  M3  M4  M5  M10  M15  M30  M45  H1  H2  H3  H4  D1
 ```
 
 - 远程只提供 M1 级 bar；**订阅更高周期由框架在本地合成**（按墙钟切桶、桶内聚合，D1 按交易日规则对齐）。合成规则、forming/final 两态、完整性标记（`extra.complete` / `first_tick_ts` 等）、会话间断的短桶行为（§3.5）与断线重连（§5），详见 Python 文档 [`python/docs/02-Bar合成与订阅规则.md`](../python/docs/02-Bar合成与订阅规则.md)。
-- 历史 K 线查询走 REST：`GET /api/v1/kline`（SDK 封装 `client.kline(symbol, period, count, source=...)`）与 `GET /api/v1/latest_bar`；查询参数 `source` 的 `auto / local / official` 语义见下文「行情选源」。
+- 历史 K 线查询走 REST：`GET /api/v1/kline`（SDK 封装 `client.kline(symbol, period, limit=100, source=..., begin_date=..., end_date=...)`；`limit` 省略 = 不截断，`begin_date`/`end_date` 为 epoch 毫秒半开区间 `[begin, end)`）与 `GET /api/v1/latest_bar`；无 bar 返回 `ok` 空页（`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `null`），不再抛 `empty`；查询参数 `source` 的 `auto / local / official` 语义见下文「行情选源」。
 
 ### bar `extra` 键（策略可见；SDK 只透传不解析）
 

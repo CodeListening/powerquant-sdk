@@ -1,4 +1,4 @@
-# powerquant 0.4.0
+# powerquant 0.5.0
 
 PowerQuant 策略 SDK（TypeScript）。**REST-first 命令面 + WS 事件流**：下单/查询走 `POST /api/v1/cmd` 与既有 GET 面；WS 只做 `hello` / `subscribe` / `unsubscribe` / `ping` + 事件流 + 断线补发。零运行时依赖，浏览器与 Node ≥22 直接用全局 `fetch` / `WebSocket`。
 
@@ -104,7 +104,7 @@ const client = new PQClient({ baseUrl, token: "<token>", session: "s/i-1",
 | `retry_place_order(receipt, **overrides)` | `retryPlaceOrder(receipt, overrides?)` | 无 overrides 还原原单 |
 | `get_order_by_client_id` / `cancel_order` / `get_strategies` | 同名驼峰 `getOrderByClientId` / `cancelOrder` / `getStrategies` | 走 REST cmd；`get_strategies` 为连接快照 |
 | `create_token` / `get_tokens` / `update_token` / `get_token_secret` / `revoke_token` / `delete_token` | `createToken` / `getTokens` / `updateToken` / `getTokenSecret` / `revokeToken` / `deleteToken` | 同名语义；admin 级；`getTokenSecret` 对应 `token_secret_get`；`deleteToken` 物理删除（不留墓碑、id 可复用） |
-| `get_accounts` / `get_positions` / `get_orders` / `get_trades` / `quote` / `kline` | 同名驼峰 | 相同 GET 面 |
+| `get_accounts` / `get_positions` / `get_orders` / `get_trades` / `quote` / `kline` | 同名驼峰 | 相同 GET 面；`kline(symbol, period?, limit?, source?, beginDate?, endDate?)`：`limit` 缺省 100、传 `null`/显式 `undefined` 省略该键（不截断）；`beginDate`/`endDate` 映射 wire `begin_date`/`end_date`（epoch ms 半开区间，违反本地抛 `PQError`）；空结果返回 `ok` 空页（`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `null`），不抛 `empty` |
 | `get_position_details` / `get_account_instruments` / 按单号查 | `getPositionDetails` / `getAccountInstruments` / `getOrder` | 便捷面补齐 |
 | `close_position` | `closePosition({ account, inst, volume? })` | 无持仓抛 `CommandError(code="empty")` |
 | `request(cmd, params)` | `request(cmd, params, { transport? })` | 缺省 REST；`transport:"ws"` 仅四连接命令 |

@@ -2,6 +2,22 @@
 
 版本政策：SemVer；破坏性变更须升 major 或按契约 `v2` 同步，弃用别名至少保留 1 个 minor。
 
+## 0.5.0
+
+### kline range 查询（同步桌面端）
+- `PQClient.kline` 签名：`kline(symbol, period = "M1", limit = 100, source?,
+  beginDate?, endDate?)`；第 3 位置参语义由旧 `count` 改为 `limit`（旧位置调用
+  `kline(sym, period, 50)` 仍发 `limit=50`）；`beginDate`/`endDate` 映射 wire
+  `begin_date`/`end_date`（epoch ms，半开 `[begin, end)`）。
+- `limit` 缺省 100；传 `null` 或显式 `undefined` 省略该键（不截断）；`limit`/
+  `beginDate`/`endDate` 本地校验（正整数 / 非负整数、`beginDate <= endDate`），
+  违规抛 `PQError` 且不发网络。
+- 应答新形：`actual_begin_ts`/`actual_end_ts`（data 与 meta 双份，空为 `null`），删除
+  `count_requested`/`count_returned`/`meta.coverage`；空结果改为 `ok` 空页
+  （`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `null`），不再抛 `empty`。
+- 版本升至 0.5.0（`package.json` / `package-lock.json` / `index.ts` `VERSION`）；
+  README 与测试同步新参数形。
+
 ## 0.4.0（BREAKING）
 
 ### Topic 硬切（破坏性）

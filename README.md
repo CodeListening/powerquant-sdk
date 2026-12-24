@@ -4,7 +4,7 @@
 
 **PowerQuant 策略 SDK（Python + TypeScript）**——把**连接、鉴权、订阅、断线恢复、幂等下单**的范式规定好，策略只写逻辑。
 
-`MIT License` · `Python ≥ 3.10` · `Node ≥ 18` · 当前版本 `v0.4.0`（两包同版本）
+`MIT License` · `Python ≥ 3.10` · `Node ≥ 18` · 当前版本 `v0.5.0`（两包同版本）
 
 面向在 PowerQuant 桌面端上写**期货策略**的开发者：你只写策略逻辑；SDK 负责与桌面端本机服务（REST + WebSocket，默认 `127.0.0.1:9600`）之间的一切接入细节，并把断线纪律写进行为里，不只写在文档里。
 

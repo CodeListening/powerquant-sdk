@@ -67,6 +67,18 @@ _DIVERGENT_CODES = (
 #: 选源词表（hello.md_source / REST source 同词表；词表外客户端即拒）。
 _MD_SOURCES = ("auto", "local", "official")
 
+
+class _DefaultLimit:
+    """区分 limit 未显式传入与显式 limit=100（repr 与旧签名缺省一致）。"""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "100"
+
+
+_DEFAULT_LIMIT: Any = _DefaultLimit()
+
 #: 仅允许走 WS 的命令（0.2.0 契约：WS 命令面只剩这四条）。
 _WS_ONLY_CMDS = frozenset({"hello", "subscribe", "unsubscribe", "ping"})
 
@@ -79,6 +91,18 @@ def _check_source(value: Any, key: str) -> str | None:
         return None
     if not isinstance(value, str) or value not in _MD_SOURCES:
         raise ValueError(f"{key} 词表外（auto/local/official）: {value!r}")
+    return value
+
+
+def _positive_int(value: Any, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{key} 须为正整数: {value!r}")
+    return value
+
+
+def _ts_ms(value: Any, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} 须为非负整数 epoch 毫秒: {value!r}")
     return value
 
 
@@ -959,11 +983,38 @@ class PQClient:
         self,
         symbol: str,
         period: str = "M1",
-        count: int = 100,
+        limit: int | None = _DEFAULT_LIMIT,
         source: str | None = None,
+        *,
+        begin_date: int | None = None,
+        end_date: int | None = None,
+        count: int | None = None,
     ) -> dict[str, Any]:
-        """历史 K 线；``source``（auto/local/official）缺省不带（服务端按 auto）。"""
-        params = {"symbol": symbol, "period": period, "count": str(count)}
+        """历史 K 线范围查询（REST ``GET /api/v1/kline``）。
+
+        - ``limit``：正整数，缺省 100（保持旧缺省行为）；``None`` = 省略该键（不截断）。
+        - ``begin_date`` / ``end_date``：epoch 毫秒，非负整数，半开 ``[begin, end)``；
+          给值才进查询参数，``begin_date > end_date`` 本地拒。
+        - ``source``（auto/local/official）缺省不带（服务端按 auto）。
+        - ``count``：**弃用别名**（保留 ≥1 个 minor，见 ``CHANGELOG.md`` 版本政策）；
+          未显式传 ``limit`` 时映射为 ``limit`` 发送；与 ``limit`` 显式同传抛
+          ``ValueError``。
+        - 空结果返回服务端 ``ok`` 空页（``bars: []``、``actual_begin_ts`` /
+          ``actual_end_ts`` 为 ``None``），不再抛 ``empty``。
+        """
+        if limit is _DEFAULT_LIMIT:
+            limit = _positive_int(count, "count") if count is not None else 100
+        elif count is not None:
+            raise ValueError("kline 的 count 已弃用，不能与 limit 同时显式传入（请改用 limit）")
+        params: dict[str, str] = {"symbol": symbol, "period": period}
+        if limit is not None:
+            params["limit"] = str(_positive_int(limit, "limit"))
+        if begin_date is not None:
+            params["begin_date"] = str(_ts_ms(begin_date, "begin_date"))
+        if end_date is not None:
+            params["end_date"] = str(_ts_ms(end_date, "end_date"))
+        if begin_date is not None and end_date is not None and begin_date > end_date:
+            raise ValueError(f"begin_date 不能晚于 end_date: {begin_date} > {end_date}")
         src = _check_source(source, "source")
         if src:
             params["source"] = src

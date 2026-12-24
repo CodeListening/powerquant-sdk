@@ -6,7 +6,7 @@
 ## 1. SDK 版本（SemVer）
 
 - 两套 SDK 按语义化版本（SemVer）：`MAJOR.MINOR.PATCH`；`0.x` 阶段破坏性变更允许出现在 MINOR 上（CHANGELOG 标注 BREAKING）。
-- 当前两套 SDK **同版本发布**（`v0.4.0`）；版本分叉后改用 `python-vX.Y.Z` / `ts-vX.Y.Z` 前缀 tag。
+- 当前两套 SDK **同版本发布**（`v0.5.0`）；版本分叉后改用 `python-vX.Y.Z` / `ts-vX.Y.Z` 前缀 tag。
 - 发布渠道：GitHub Releases（主）+ Gitee Releases（镜像，同 tag 同资产）；PyPI / npm 上架暂缓，未来上架时包名均为 `powerquant`。
 
 ## 2. 契约版本（策略 API）

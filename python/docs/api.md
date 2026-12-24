@@ -1,4 +1,9 @@
-# API 参考（powerquant 0.4.x）
+# API 参考（powerquant 0.5.x）
+
+> **0.5.0**：`PQClient.kline` 改 range 查询——`limit`（缺省 100，`None` = 不截断）+
+> `begin_date`/`end_date`（epoch 毫秒，半开 `[begin, end)`）；旧 `count` 保留为弃用别名
+> （≥1 minor，未显式传 `limit` 时映射为 `limit`，同传抛 `ValueError`）；空结果返回 `ok`
+> 空页（`bars: []`，`actual_end_ts: null`），不再抛 `empty`。
 
 > **0.4.0 BREAKING**：交易/账户 topic 去 asset 前缀（`order:<symbol>` / `trade:<symbol>` /
 > `position:<account>` / `account:<account>`；通配 `order:*` 等）；旧形 `{asset}.order:...`
@@ -54,7 +59,7 @@ on_trade / on_position / on_account / on_resync / on_consistency`。
 | `create_token(id, *, name=None, permission=None, token=None)` / `get_tokens()` / `update_token(id, *, name=None, permission=None, token=None)` / `get_token_secret(id)` / `revoke_token(id)` / `delete_token(id)` | Token 管理（**admin 级**，经 `token_create` / `get_tokens` / `token_update` / `token_secret_get` / `token_revoke` / `token_delete`）；`delete_token` 物理删除（不留墓碑、id 可复用）；`get_token_secret` 是唯一明文出声面；`permission ∈ readonly/trade/admin`（新建缺省 readonly）；`get_tokens` 返回行列表（不含 secret） |
 | `rest_get(path, params=None)` / `rest_cmd(cmd, params)` | REST 面（恒带 `Authorization: Bearer`；401/403 → `GateDenied`；其余失败 → `CommandError`/`PlaceOrderError`） |
 | `get_accounts()` / `get_positions(account=None)` / `get_orders(account=None, status=None, source=None)` / `get_trades(account=None)` / `get_position_details(account=None)` / `get_order(order_id)` / `get_account_instruments(channel="ctp", account=None)` | REST 查询封装（列表形态；`get_order` 无此单抛 `CommandError(code=empty)`） |
-| `quote(symbols)` / `kline(symbol, period="M1", count=100, source=None)` | 行情查询（`kline` 的 `source`：`auto`/`local`/`official`，缺省不带；词表外 `ValueError`；周期词表见 `PERIODS`） |
+| `quote(symbols)` / `kline(symbol, period="M1", limit=100, source=None, *, begin_date=None, end_date=None, count=None)` | 行情查询：`limit` 正整数（缺省 100；`None` 省略键 = 不截断）；`begin_date`/`end_date` 非负 epoch 毫秒、半开 `[begin, end)`（`begin > end` 本地拒）；`count` 为**弃用别名**（≥1 minor；未显式传 `limit` 时映射发送，与 `limit` 同传抛 `ValueError`）；`source`：`auto`/`local`/`official`，缺省不带，词表外 `ValueError`；周期词表见 `PERIODS`；空结果返回 `ok` 空页（`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `None`），不抛 `empty` |
 | `close_position(account, inst, volume=None, *, price=None, order_type=None)` | 平仓助手：查持仓自动定方向/offset/手数；缺省市价单；无持仓抛 `CommandError` |
 | `flatten_all()` | **Beta**：平掉当前查询到的全部可平净持仓（逐仓调 `close_position`） |
 | `add_event_handler` / `add_resync_handler` / `add_state_handler` | 原始回调面（回调异常记日志不拖垮泵） |

@@ -1,6 +1,6 @@
-/** powerquant 0.4.0 公开面（BREAKING：交易类 topic 去 asset 前缀等；身份=token id）。 */
+/** powerquant 0.5.0 公开面（kline 改 range 查询；count 弃用别名；空结果 ok 空页）。 */
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 
 export {
   PQClient, type PQClientOptions, type PlaceOrderParams, type PlaceReceipt,
