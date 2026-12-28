@@ -21,7 +21,7 @@
 
 | 通道 | 入口 | 承载 | 鉴权取凭 |
 |---|---|---|---|
-| REST | `http://127.0.0.1:9600/api/v1/*` | 17 条 GET 快照查询 + `POST /api/v1/cmd` 全部命令（命令正本） | `Authorization: Bearer <token>`（恒验） |
+| REST | `http://127.0.0.1:9600/api/v1/*` | 18 条 GET 路由（17 Read + `/api/v1/tokens` Admin，含 `/api/v1/discover`）+ `POST /api/v1/cmd` 全部命令（命令正本） | `Authorization: Bearer <token>`（恒验） |
 | WebSocket | `ws://127.0.0.1:9600/ws` | 仅 `hello` / `subscribe` / `unsubscribe` / `ping` + 事件推送 / 断线补发 / 心跳 | 握手子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（服务端升级前验签；`?token=` 已删除） |
 
 - 鉴权恒开（无 `api.auth_required` 开关，`127.0.0.1` 不例外）：无/坏凭证
@@ -39,18 +39,22 @@ permission   权限档            trade             （readonly ⊂ trade ⊂ ad
 session      事件续传基线的键   ma-cross/i-01     （subscribe 声明；建议 <token-id>/<实例>）
 ```
 
-`hello` 不声明身份：参数仅 `{md_source?, manifest?}`。
+`hello` 不声明身份：参数仅 `{manifest?}`（`md_source` 已退役：未知键 fail-closed
+`malformed`；应答仅 `{connected_ms}`；设置键 `market_data.md_source_default` 一并删除）。
 
 接入手序（推荐；① ② 走 WS 连接，③ 起全部走 REST）：
 
 ```jsonc
-// ① WS：hello（行情选源/插件会话；不声明身份，应答不回显身份字段）
-→ {"v":1,"req_id":"r1","cmd":"hello","params":{"md_source":"auto"}}
-← {"v":1,"type":"rsp","req_id":"r1","cmd":"hello","ok":true,"data":{"md_source":"auto","connected_ms":1765500000000,...}}
+// ① WS：hello（插件会话入口；不声明身份，应答不回显身份字段）
+→ {"v":1,"req_id":"r1","cmd":"hello","params":{}}
+← {"v":1,"type":"rsp","req_id":"r1","cmd":"hello","ok":true,"data":{"connected_ms":1765500000000}}
 
 // ② WS：订阅（带 session+last_seq 断线续传；filter 可选，pre-seq；词表以代码为准）
+//    topics 含行情 topic（tick/bar/市场通配或 *）时 channel 必填（三段 gateway id，无默认路由，
+//    缺/空 → malformed）；纯交易/账户 topic（order/trade/position/account）可省略 channel
 → {"v":1,"req_id":"r2","cmd":"subscribe","params":{
      "topics":["fut.tick:rb2705.SHFE","order:*","trade:*","position:*","account:*"],
+     "channel":"md:ctp:default",
      "filter":{"account":["acct1"]},"session":"ma-cross/i-01","last_seq":120}}
 ← {"v":1,"type":"rsp","req_id":"r2","cmd":"subscribe","ok":true,"data":{"topics":[...],"gap":null,"md_expansion":{
      "applied":true,"reason":null,"source":"strategy:ma-cross",
@@ -58,13 +62,15 @@ session      事件续传基线的键   ma-cross/i-01     （subscribe 声明；
      "expanded_symbols":["rb2705.SHFE"],"added":1,"existing":0,"limit":5000,"note":null},...}}
 // md_expansion 语义见 §3 第 11 条（非行情 topic / 通配 pattern 时为 null；只读凭证不扩张并出 note）
 
-// ③ REST：下单（幂等键必带——断线重放安全）。策略归因 = token id：
+// ③ REST：下单（幂等键必带——断线重放安全；sync_ticket 为 sync_init → sync_confirm 所得
+//    ticket_id 字符串，W-8 起不收 {ticket_id} 对象；SDK 内部自动签票并以字符串上送）。策略归因 = token id：
 //    token 由 admin 在 API 服务页/管理面预建（token_create 为 admin 级，例：{id:"ma-cross", permission:"trade"}）
 POST http://127.0.0.1:9600/api/v1/cmd
 Authorization: Bearer <token>
 → {"v":1,"req_id":"r3","cmd":"place_order","params":{
      "account":"acct1","inst":"rb2705.SHFE","direction":"buy","offset":"open",
-     "order_type":"gfd","price":3200.0,"volume":1,"client_order_id":"ma-cross/20261214/0001"}}
+     "order_type":"gfd","price":3200.0,"volume":1,"client_order_id":"ma-cross/20261214/0001",
+     "sync_ticket":"sdk-...:0:...（ticket_id 字符串）"}}
 ← HTTP 200 {"v":1,"type":"rsp","req_id":"r3","cmd":"place_order","ok":true,"data":{
      "accepted":true,"order_ref":"acct1/20261214/000001",
      "client_order_id":"ma-cross/20261214/0001","state":"accepted",
@@ -96,29 +102,34 @@ Authorization: Bearer <token>
    **状态一致前禁止下单**；未知 session 按新会话出声处理。
 5. **可信归因（token id）**：订单/调用 `source = strategy:<token-id>`（`default`
    行即 `strategy:default`），由服务端按握手验签的凭证派生。旧形态
-   `strategy:<id>@<hash8>` 只读兼容（解析取 `@` 前段），新写入永不生成旧形态。
-   `hello` 不声明身份（仅 `md_source` / `manifest`），不决定订单 `source`。显式传
-   `source` 一期兼容（改绑 + 审计 + 应答 `source_self_report` 告警），后续版本拒收。
+   `strategy:<id>@<hash8>` 自 W-10 起拒收（解析/装载 fail-closed，存量须先离线迁移
+   `ops/w10_migrate.py`），新写入永不生成旧形态；已用于下单的 token id 持久占用
+   （`tokens.json` 根级 `used_ids`），撤销/删除后均不可复用。
+   `hello` 不声明身份（仅可选 `manifest`），不决定订单 `source`。W-9 起
+   `place_order` 请求拒绝任意 `source` 字段（含 `null`、空串、等于本人、冒名、
+   非字符串），一律 `malformed`（`details` 带 `account`/`op`/`reason`），在票据门、
+   幂等、风控、柜台之前拒收，零副作用；无改绑、无 `strategy.source_self_report`
+   审计与应答 `source_self_report` 字段，无兼容别名。
 6. **持仓模型**：v1 公开两种 `position_model`——柜台查询快照 `"broker"`、成交派生净额模型
    `"netting"`（快照优先，无快照时走派生）；今昨仓拆分非稳定契约。
 7. **时间单位**：一律 epoch 毫秒。
 8. **组合合约**：`SP/SPC/SPD/IPS` 组合价差可为负或零（只校验有限性，最终
    合法性交柜台裁定）；风控开启组合价格带时，两腿行情须时间对齐且新鲜，
    腿行情不可用即 fail-closed 拒单。
-9. **行情选源（additive）**：`hello` params 可带 `md_source`（`auto` / `local` / `official`；
-   缺省或空串 = 未声明），优先级 = 显式 `subscribe{channel}` > `hello.md_source`
-   （`auto`/`local`/`official` 都算显式）> 设置默认（`market_data.md_source_default`，
-   缺省 `auto`）> 合并流 `auto`；显式 `md_source:"auto"` 压过设置默认。`local` =
-   只收本地行情通道 tick 与本地聚合根/forming；`official` = 只收远程行情通道 tick
-   与服务器根/服务器 forming 帧；`seed`（种子合并根）只进 `auto` 合并流；
-   合并流 forming 候选非本地级时，本地 forming 候选另行定向补投给 `local` 会话。
-   每根经行情通道发出的 bar 在 `extra.src` additive 带来源标记（`local` / `seed` /
-   `server`）供策略核验；非行情帧（订单/成交/持仓/账户/控制）不受选源约束。历史
-   查询 additive `source`（REST `/api/v1/kline`、`/api/v1/latest_bar` 查询参数）：
-   `auto` 缺省本地优先回源链 / `official` 只查服务器（不读本地窗，行情服务未连接
-   = 缺口如实 + 提示）/ `local` 只读本地窗、叠加根与本地盘（不触发回源）；
-   `meta.source`（`memory|server|mixed`）语义不变，按来源标注而非存储位置；
-   `auto` / `local` 不主动向服务器校验已覆盖的桶，要最新值用 `official`。
+9. **行情路由（显式 channel 三段唯一；hello 选源已退役）**：`hello` 不再接受
+   `md_source`（未知键 fail-closed `malformed`；设置键 `market_data.md_source_default`
+   已删除）。WS `subscribe` 含行情 topic（`tick`/`bar`/市场通配及全量 `*`）时必须
+   显式带 `channel`（三段 gateway id `md:<type>:<label>`，如 `md:ctp:default`），
+   无默认路由：缺/空 → `malformed`（`details` 带 `channel`/`op`/`candidates`）；
+   纯交易 topic（`order`/`trade`/`position`/`account`）可省略。`channel` 唯一口径为
+   三段 ID：裸 label / 两段 / 旧别名（`official`、`ctp-default` 等）一律 `malformed`
+   「通道不存在」，不做歧义猜测或隐式兜底。每根经行情通道发出的 bar 在 `extra.src`
+   additive 带来源标记（`local` / `seed` / `server`）供策略核验；非行情帧
+   （订单/成交/持仓/账户/控制）不受通道过滤约束。W-5 起历史/快照读面统一走显式实例
+   `POST /api/v1/cmd` 的 `get_bars` / `get_snapshots`（旧 REST `/api/v1/kline`、
+   `/api/v1/latest_bar` 及 SDK `kline()`/`quote()` 已删；`get_bars` 的 `source` 参数
+   退役，显式传含 `auto` 回 `malformed`）；历史零行回 `empty`，最新 final bar 取同实例
+   `limit=1` 尾行；`meta.source`（`memory|server|mixed`）按来源标注而非存储位置。
    历史回源 `get_bars` 每根 bar 的 `extra` additive 可带 `server_id`（写入该 bar 的
    行情服务实例主键）与 `upstream_src`（上游来源原始值），未知不带键；与 `extra.src`
    互不覆盖——策略可见可核验，SDK 不解析。
@@ -129,17 +140,32 @@ Authorization: Bearer <token>
     取单段 head，`asset` 对交易/账户 topic 不命中（交易类无 asset 维度）。filter 变更必须重订阅
     （新 subscribe 携带新 filter），切换清补发窗并触发 `full_resync`，客户端以
     REST 快照校准。
-11. **快照元数据（additive）**：`AccountView`（`account` 成交派生帧、
-    `get_accounts` / `/api/v1/funds` 行）与 `PositionSnapshot`（`position` 帧）带
-    `as_of`（本机收到柜台快照的 epoch 毫秒；未知不出键）与 `source`
-    （`broker` 柜台快照 / `computed` 成交派生；模拟盘同走 `broker`）；
-    `AccountView` 不带 `stale`，`PositionRow` 行内不加任何元数据键。柜台账户快照
-    读数的 `position_model` 为 `"broker"`，成交派生读数/行保持 `"netting"`。
-    持仓查询（`get_positions` / `GET /api/v1/positions`）`data` 顶层加
-    `as_of`（相关账户最大值，未知省略）、`source`（单一值或 `mixed`）、
-    `stale`（`bool` 恒出：任一相关账户网关状态非 `connected` 即 `true`；断线不清空
-    快照）。`PositionSnapshot.stale` 事件帧恒 `false`，查询应答按网关状态现算；
-    `complete` 为内部质量位，不作为独立 wire 键输出。
+11. **快照元数据（additive；规格 §3.2 三层，真源 `crates/model/src/trade.rs`）**：全部
+    additive 字段 `#[serde(default, skip_serializing_if="Option::is_none")]`——
+    **缺席 = 未知，显式 `0` = 已知零**，不构造 `Some(0)` 冒充真零。三层不可混同：
+    - ①**模型行** `crates/model` 的 `Account` / `Position`（Hub 事件与存量快照载荷）：
+      `Account.stale`（`bool`）**仅模型行有值**，additive `as_of` / `source`
+      （`broker` / `computed` / `mixed`）/ `session_epoch`；`Position` 无 `source`、
+      行内不加元数据键。`as_of` = 本机接收时刻（`apply_account_at` 注入、`>0` 才写，
+      不得以 `refreshed_at` 或 HTTP 生成时间代替）；无接收证据旧行 `as_of=None`
+      （不出键）且 `stale=true`。柜台账户快照读数的 `position_model` 为 `"broker"`，
+      成交派生读数/行保持 `"netting"`。
+    - ②**查询 DTO** `AccountView`（`account` 成交派生帧、`get_accounts` / `/api/v1/funds`
+      行）**没有 `stale` 键**（模型行有 ≠ DTO 行有），带 additive `as_of` / `source`
+      （`broker` / `computed` / `mixed`）；持仓查询（`get_positions` /
+      `GET /api/v1/positions`）`data` 顶层带 `as_of`（相关账户最大值，未知省略）、
+      `source`（单一值或 `mixed`）、`stale`（`bool` 恒出：任一相关账户网关状态非
+      `connected` 即 `true`；断线不清空快照）。`PositionSnapshot.stale` 事件帧恒
+      `false`，查询应答按网关状态现算；`complete` 为内部质量位，不独立出 wire 键。
+    - ③**会话元信息** `session_epoch` 仅 `sync_init` 与带 `session` 的 `get_accounts`
+      在应答出口注入 `AccountView`（会话时钟递增），模型 `Account` 与 Hub 事件保持缺席、
+      REST `/api/v1/funds` 侧保持 `None`。交易应答另有快照头
+      `meta{watermark_seq,session_epoch,as_of_ms}`，与行级元信息分开；多账户不给全局-single 结论。
+    - `Position` 行级 additive：`sellable_qty`（CTP 方向汇总 `volume−平仓冻结`、paper
+      按在挂平仓冻结、T2 `enable_amount` clamp `[0,volume]`；engine 聚合组内全有值才求和、
+      派生行恒 `None`）、`cost_price`（仅 T2 股票段 `>0` 有限值填充）、
+      `locked_qty` / `lock_reason`（无真实上游来源，全生产方恒 `None` 登记）；
+      缺席不出键。完整口径见 `docs/strategy-api/README.md`。
 12. **组合盈亏归因（additive）**：`PositionRow` 仅柜台快照 `"broker"` 组合行
     增两字段（均 `Option`，缺省省略键）：`float_profit_computed`（数值）与
     `pnl_source`（字符串 token：`"computed_legs"` / `"unavailable"`）。非组合行与
@@ -197,23 +223,62 @@ Authorization: Bearer <token>
 | 族 | 命令 | 备注 |
 |---|---|---|
 | 会话（仅 WS） | `hello` / `subscribe` / `unsubscribe` / `ping` | 唯有这四条走 WS 连接（会话与订阅锚在连接上）；`ping` 两面皆可用 |
-| 策略查询 | `get_strategies` | 连接快照 `{token_id,name,session,connected_ms,md_source?}`（数据源=握手验签连接注册表） |
-| 交易 | `place_order` / `cancel_order` / `get_orders` / `get_order` / `get_order_by_client_id` / `get_positions` / `get_trades` / `get_accounts` | 下单撤单必经风控全闸 |
+| 交易 | `place_order` / `cancel_order` / `get_orders` / `get_order` / `get_order_by_client_id` / `get_positions` / `get_trades` / `get_accounts` | 下单撤单必经风控全闸；`cancel_order`/`get_order` 必填 `{account, order_id}` 且校验归属（跨账户撤单 `malformed` 同未知在挂文案、查询 `empty`） |
+| A股行情 / 能力发现 | `md_subscribe`（既有，S4 经统一门面 `ensure_md_subscribed` 封装）/ `get_bars` / `get_detail` / `get_instruments` / `get_f10` / `get_finance` / `get_xdxr` / `get_channel_caps` / 发现面由 SDK `discover()` 走 `GET /api/v1/discover`（wire `discover_channels` 命令保留给桌面/UI） | 只读命令（`md_subscribe` 为 Trade）；`channel` 唯一口径为三段 gateway id `md:<type>:<label>`（股票族必填；裸/两段/旧别名 malformed「通道不存在」）；形状详见 SPEC §6.3 / §6.4；`get_detail` 为 QTICK 明细面（先行 `kind="tick"`）；`discover_channels` 应答 additive `accounts[]`/`permissions` 由服务端按 token 档位裁剪 |
 
 > 管理面命令（凭证、风控、设置、行情通道、账户、插件/通知等）不随 SDK 公开。
+
+### A股行情查询与能力发现（SPEC §6 口径）
+
+统一门面 `PQClient` 新增九方法（含 QTICK `get_detail`、发现面 `discover`；Python / TS 双包同名同签名，见 `python/docs/api.md`），
+一律走 `POST /api/v1/cmd`、返回应答 `data` 的 dict / `Json`（SDK 只透传不解析）。
+`ensure_md_subscribed` / `get_detail` / `get_instruments` / `get_f10` / `get_finance` / `get_xdxr`
+的 `channel` 恒必填，线上 `params.channel` 恒带三段 gateway id `md:<type>:<label>`
+（内置 `md:stock-local1:default` / `md:stock-local2:default`）；解析 = 只认显式参数，
+缺失/空白本地抛 `ChannelRequiredError`（两端均 `PQError` 子类、非 `CommandError`，
+**不发请求**；不再有默认通道配置，客户端不做本地补齐）。裸 label / 两段 / 旧别名由
+服务端回 `malformed`「通道不存在」、SDK 以 `CommandError` 透出。
+历史 K 线 `get_bars` 与快照 `get_snapshots` 均走显式 `channel`（必填三段 gateway id：缺能力直接报错、不回退选源）；
+旧 REST `kline()` / `quote()` 与 `source` 参数已删除（服务端 `get_bars` 显式 `source` 含 `auto` 拒 `malformed`）；
+`get_bars` 零历史行回 `empty`（SDK `CommandError(code="empty")`），最新 final bar 取同实例 `limit=1` 尾行；
+股票 bar 的 `extra.hq_bucket = "server"` 为 additive 键。
+能力发现 `get_channel_caps` 忠实直通（每次直取服务端应答、无客户端缓存/不解释字段）、
+无参列举全部、不套默认 channel，显式 `channel=""`/空白本地拒（参数只认 `channel`）；
+`discover()`（唯一公开发现入口，走 `GET /api/v1/discover`）返回 `count`/`channels`/`accounts`/`permissions`
+（Python `DiscoverResult` = dict 子类 + 属性访问；TS `DiscoverResult` 四键必填类型），
+三档可见性由服务端按 token 裁剪（readonly 空表 / trade 仅启用账户 / admin 全量），
+SDK 不二次过滤；合法空表不抛，缺必填键/错型抛本地 `ProtocolError`（`code="protocol_error"`，非 wire 码）。
+W-7 起 SDK 删公开 `request`/`rest_get`/`rest_cmd`、token 六方法与 `get_strategies`/`getStrategies`；账户域查询/撤单/按号查全部显式必填 `account`（`get_account_instruments` 另必填 `channel` 并返回 `instruments` 行数组；`get_accounts`/`get_funds` 返回 `AccountView` 行数组）；公开 `resync` 必填 `account` 返回 `ResyncResult`。
+显式 `channel=""`/空白本地拒 `ChannelRequiredError`。其应答
+`{channels:[{id, channel, type, connected, domains, commands}]}`（`id` 为三段 gateway id
+`md:<type>:<label>`，行内无 `gateway` 键；两通道并存时出两行，
+`stock-local2` 行 additive 带 `tick_mode` / `notice`）；切换通道只改 `channel` 参数，
+方法表不变。目标通道无该能力回 `unsupported` → SDK 抛 `UnsupportedFeature` / `UnsupportedFeatureError`；服务端不认识命令回
+`malformed`「未知命令」→ SDK 原样透传 `CommandError(code="malformed")`（不冒充能力不支持，绝不返回空列表冒充成功）；
+`ChannelRequiredError`（未选 channel，两端 `PQError` 子类）与 `UnsupportedFeature` / `UnsupportedFeatureError`（目标通道无能力，`CommandError` 子类）严格区分。
+交易面只保留单一 `place_order` / `retry_place_order`（无 `futures_order` / `stock_order` 糖衣，无客户端 `close_position` / `flatten_all`）；其余 `stock_*` 方法组仅登记路线图。
 
 完整参数形状（JSON Schema）：`docs/strategy-api/schema/`；REST 路径：
 `docs/strategy-api/openapi.yaml`；WS 通道与消息：`docs/strategy-api/asyncapi.yaml`。
 
 ## 6. 错误码
 
-词表（additive-only）：`unreachable / timeout / malformed / risk_rejected /
-write_mode / whitelist / meta_missing / empty / confirmation_required /
-rate_limited / account_invalid / unauthorized / forbidden`（上游新增码在旧
-消费方落 `unknown` 兜底）。语义与 REST 状态码映射见
-`docs/strategy-api/README.md` 错误码表。`malformed` 另有一个 v2.0 专用形：
-message 以 `[ws_command_removed]` 起头 = 在 WS 连接上发送了非会话命令（未执行，
-改走 REST）。
+词表（additive-only，与机器正本 `docs/strategy-api/schema/envelope.rsp.json` 同步）：
+`unreachable / timeout / malformed / risk_rejected / write_mode / whitelist /
+meta_missing / empty / confirmation_required / rate_limited / account_invalid /
+trading_session_offline / unauthorized / forbidden / unsupported / inconsistent`
+（上游新增码在旧消费方落 `unknown` 兜底）。语义与 REST 状态码映射见
+`docs/strategy-api/README.md` 错误码表；其中：
+- `trading_session_offline` = 交易会话未连接（账户网关非 `connected`；下单前置快速失败，
+  不占幂等键/不扣风控预留/无 `order.gateway_reject` 审计；REST 200），SDK 静默/校准中
+  也以本码本地拒单；
+- `inconsistent` = 双侧一致性协议拒绝（`place_order` 无票/非字符串或对象票/失效/过期/epoch 变/水位缺口，
+  或 `sync_confirm` 水位不连续；`details` 带 `account`/`op`/`reason`/`client_order_id`/
+  `query_cmd`，confirm 侧带 `session`；`suggestion` 指重同步；REST 200）；
+- `unsupported` = 目标通道或当前桌面端不支持该能力（REST 200，message
+  `[unsupported] 通道 "…" 不支持…`），SDK 抛 `UnsupportedFeature`（Python）/ `UnsupportedFeatureError`（TS）；
+- `malformed` 另有 v2.0 专用形：message 以 `[ws_command_removed]` 起头 = 在 WS 连接上
+  发送了非会话命令（未执行，改走 REST）。
 
 ## 7. 版本与演进
 

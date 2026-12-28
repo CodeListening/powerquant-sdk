@@ -1,14 +1,15 @@
 /** Strategy —— 薄镜像基类（回调范式 + 一致性守卫 + 幂等下单 + 生命周期托管）。 */
 
-import {
-  PQClient, type PlaceOrderParams, type PlaceReceipt, type PQClientOptions,
-} from "./client.js";
+import { PQClient, type PQClientOptions } from "./client.js";
 import type { Event, SubscribeFilter } from "./protocol.js";
-import type { Json } from "./errors.js";
+import type {
+  Account, AccountView, Bar, Order, PositionSnapshot, ResyncResult, Tick, Trade,
+} from "./models.js";
 
 export type RunOptions = Omit<PQClientOptions, "session"> & {
   session?: string;
   topics?: string[];
+  channel?: string;
 };
 
 type Hook = () => void | Promise<void>;
@@ -19,7 +20,8 @@ export abstract class Strategy {
   topics: string[] = ["order:*", "trade:*", "position:*", "account:*"];
   /** subscribe.filter（pre-seq 会话级过滤）。 */
   filter?: SubscribeFilter;
-  mdSource?: string;
+  /** 行情订阅通道（三段 gateway id，如 "md:ctp:default"）；topics 含行情 topic 时必填。 */
+  channel?: string;
   client: PQClient | null = null;
 
   private _stopSignal: (() => void) | null = null;
@@ -30,14 +32,14 @@ export abstract class Strategy {
     const client = new PQClient({
       ...opts,
       session: opts.session ?? this.session,
-      mdSource: this.mdSource ?? opts.mdSource,
     });
     this.client = client;
     client.addEventHandler((ev: Event) => this._dispatch(ev));
-    client.addResyncHandler((snapshot: Json) => this._safe(() => this.onResync(snapshot)));
+    client.addResyncHandler((snapshot: ResyncResult) =>
+      snapshot.reason === "sync_init" ? this.onResync(snapshot) : this._safe(() => this.onResync(snapshot)));
     client.addStateHandler((c: boolean) => this._safe(() => this.onConsistency(c)));
     try {
-      await client.connect(opts.topics ?? this.topics, this.filter);
+      await client.connect(opts.topics ?? this.topics, this.filter, this.channel ?? opts.channel);
       // 启动校准失败保持不一致态：等恢复一致后再调 onStart（不抢跑）
       while (!client.consistent && !this._stopped) {
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
@@ -73,32 +75,25 @@ export abstract class Strategy {
     }
   }
 
-  placeOrder(p: PlaceOrderParams): Promise<PlaceReceipt> {
-    if (!this.client) throw new Error("策略未运行（run/startInTask 之后再下单）");
-    return this.client.placeOrder(p);
-  }
-
-  retryPlaceOrder(receipt: PlaceReceipt, overrides: Partial<PlaceOrderParams> = {}): Promise<PlaceReceipt> {
-    if (!this.client) throw new Error("策略未运行");
-    return this.client.retryPlaceOrder(receipt, overrides);
-  }
-
   get consistent(): boolean { return this.client?.consistent ?? false; }
 
   private _dispatch(ev: Event): void {
-    const table: Record<string, (payload: Json) => void | Promise<void>> = {
-      tick: (p) => this.onTick(p),
-      bar: (p) => this.onBar(p),
-      order: (p) => this.onOrder(p),
-      trade: (p) => this.onTrade(p),
-      position: (p) => this.onPosition(p),
-      account: (p) => this.onAccount(p),
-    };
     // 市场 topic 为 {asset}.{kind}:...；交易/账户 topic 为单段 head（无 asset 前缀）。
     const head = ev.topic.split(":", 1)[0] ?? "";
     const kind = head.includes(".") ? (head.split(".")[1] ?? "") : head;
-    const fn = table[kind];
-    if (fn) void this._safe(() => fn(ev.data));
+    const d = ev.data;
+    const fn = (): void | Promise<void> => {
+      switch (kind) {
+        case "tick": return this.onTick(d as unknown as Tick);
+        case "bar": return this.onBar(d as unknown as Bar);
+        case "order": return this.onOrder(d as unknown as Order);
+        case "trade": return this.onTrade(d as unknown as Trade);
+        case "position": return this.onPosition(d as unknown as PositionSnapshot);
+        case "account": return this.onAccount(d as unknown as AccountView);
+        default: return undefined;
+      }
+    };
+    void this._safe(fn);
   }
 
   private async _safe(fn: Hook): Promise<void> {
@@ -112,13 +107,13 @@ export abstract class Strategy {
   // 缺省 no-op 钩子（可同步或 async）。
   onStart(): void | Promise<void> {}
   onStop(): void | Promise<void> {}
-  onTick(tick: Json): void | Promise<void> {}
-  onBar(bar: Json): void | Promise<void> {}
-  onOrder(order: Json): void | Promise<void> {}
-  onTrade(trade: Json): void | Promise<void> {}
-  onPosition(data: Json): void | Promise<void> {}
-  onAccount(data: Json): void | Promise<void> {}
-  onResync(snapshot: Json): void | Promise<void> {}
+  onTick(tick: Tick): void | Promise<void> {}
+  onBar(bar: Bar): void | Promise<void> {}
+  onOrder(order: Order): void | Promise<void> {}
+  onTrade(trade: Trade): void | Promise<void> {}
+  onPosition(data: PositionSnapshot): void | Promise<void> {}
+  onAccount(data: AccountView | Account): void | Promise<void> {}
+  onResync(snapshot: ResyncResult): void | Promise<void> {}
   onConsistency(consistent: boolean): void | Promise<void> {}
 }
 

@@ -13,6 +13,7 @@ ACCOUNT = "ctp"      # 账户 label
 
 
 class PlaceAndCancel(Strategy):
+    channel = "md:ctp:default"  # 改为本机实际通道
     session = "place-cancel-demo/sim-01"
     topics = [f"fut.tick:{INST}", "order:*"]
 
@@ -24,7 +25,9 @@ class PlaceAndCancel(Strategy):
     async def on_start(self):
         # 1. 真实探查行情（只读），取跌停价；行情源缺席时用模拟价演示流程
         try:
-            tick = (await self.client.quote(INST))["quotes"][0]
+            tick = (
+                await self.client.get_snapshots([INST], channel="md:ctp:default")
+            )["snapshots"][0]
             print(f"[1 探查行情-真实] {tick}")
         except Exception as exc:  # noqa: BLE001
             tick = {"symbol": INST, "last": 2286.0, "low": 2280.0,
@@ -34,7 +37,7 @@ class PlaceAndCancel(Strategy):
               f"跌停价={tick.get('lower_limit')} 涨停价={tick.get('upper_limit')}")
         self.price = tick["lower_limit"]
 
-        # 2. 模拟跌停价买入 1 手（真实版：await self.place_order(...)）
+        # 2. 模拟跌停价买入 1 手（真实版：await self.client.place_order(...)）
         print(f"[2 模拟下单·未真下] account={ACCOUNT} inst={INST} direction=buy "
               f"offset=open order_type=gfd price={self.price}(跌停价) volume=1")
 
@@ -50,7 +53,7 @@ class PlaceAndCancel(Strategy):
 
     async def _cancel_later(self):
         await asyncio.sleep(10)
-        # 真实版：await self.client.cancel_order(self.order_id)
+        # 真实版：await self.client.cancel_order(ACCOUNT, self.order_id)
         print(f"[4 模拟撤单·未真撤] order_id={self.order_id}")
         await self.on_order({
             "order_id": self.order_id, "status": "cancelled",

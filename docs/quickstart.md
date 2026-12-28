@@ -2,10 +2,12 @@
 
 > 目标：从零开始，**5 分钟内跑通第一个策略**（先只读行情，再一行代码切入交易）。
 > 遇到问题直接翻 [`troubleshooting.md`](troubleshooting.md)；架构背景见 [`architecture.md`](architecture.md)。
+>
+> 公开面为平铺方法；桌面规格 §9 示例中的 `pq.market` / `pq.trading` 嵌套门面**非当前承诺**（未实现），本文示例一律用平铺 API。
 
 ## 1. 前置：装桌面端
 
-1. 下载并安装 **PowerQuant 桌面端**（闭源、免费）：**[下载 PowerQuant 桌面端](<DESKTOP_DOWNLOAD_URL>)**（发布前回填官网地址）。
+1. 下载并安装 **PowerQuant 桌面端**（闭源、免费）：**[下载 PowerQuant 桌面端](https://www.powerquant.top/download)**。
 2. 启动桌面端，完成期货账户的交易自动登录（账户在桌面端内管理，SDK 不接触账户口令）。
 3. API 服务默认监听本机 `127.0.0.1:9600`（REST + WebSocket，鉴权恒开）。远程部署属进阶场景，见 [FAQ：能否远程连接](faq.md#能否远程连接桌面端)。
 
@@ -20,7 +22,7 @@
 | `admin` | + 管理面（token 管理等） | 日常策略**不需要** |
 
 - 身份 = token id：这个 token 下的订单 `source` 恒为 `strategy:<token-id>`，归因只认 token。
-- token 明文仅在创建时展示（admin 级亦可事后经 `get_token_secret` 取回）；泄露/轮换可在服务页撤销或重建。
+- token 明文仅在创建时展示（桌面「API 服务」页可查看/轮换明文；SDK 不封装 token 管理方法）；泄露/轮换可在服务页撤销或重建。
 
 ## 3. Python：5 分钟
 
@@ -47,6 +49,7 @@ from powerquant import Strategy
 
 
 class MaCross(Strategy):
+    channel = "md:ctp:default"  # 行情订阅须显式三段 gateway id
     session = "ma-cross/i-01"
     topics = ["fut.tick:rb2705.SHFE", "order:*", "trade:*",
               "position:*", "account:*"]
@@ -54,7 +57,7 @@ class MaCross(Strategy):
     async def on_tick(self, tick):
         if not self.consistent:      # 一致态守卫：不一致期间不下单
             return
-        receipt = await self.place_order(
+        receipt = await self.client.place_order(
             account="你的账户名", inst="rb2705.SHFE",
             direction="buy", offset="open", order_type="gfd",
             price=tick["last"] - 5, volume=1,
@@ -107,9 +110,10 @@ const client = new PQClient({
   session: "node-demo/i-1",
 });
 client.addEventHandler((ev) => console.log(ev.topic, ev.data));
-await client.connect(["fut.tick:*"]);            // 订阅全部合约 tick
+await client.connect(["fut.tick:*"], undefined, "md:ctp:default"); // 行情订阅须显式三段 channel id
 const receipt = await client.placeOrder({
-  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", price: 3000, volume: 1,
+  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", offset: "open",
+  price: 3000, volume: 1,
 });
 console.log(receipt.orderRef, receipt.clientOrderId, receipt.source); // 受理 ≠ 成交
 await client.close();
@@ -121,7 +125,7 @@ await client.close();
 ## 升级提示（0.3.0 → 0.4.0，BREAKING）
 
 - 交易/账户 topic 去 asset 前缀：`order:*` / `trade:*` / `position:*` / `account:*`（如 `order:<symbol>`）；旧形 `fut.order:*` 等拒收，`fut.*` 通配不再罩住交易事件。
-- 新增 `delete_token` / `deleteToken`（`token_delete`，admin 级；物理删除、不留墓碑、id 可复用）。
+- token 删除/撤销在桌面「API 服务」页操作（W-7 起 SDK 已移除 token 管理方法）。
 - 迁移与兼容政策见 [`versioning.md`](versioning.md) 与 [`CHANGELOG.md`](../CHANGELOG.md)。
 
 ## 5. 下一步

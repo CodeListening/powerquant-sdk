@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import typing
 
 import pytest
 
@@ -27,6 +26,7 @@ async def test_run_finally_on_stop_and_close_on_exception() -> None:
     class CrashStart(Strategy):
         session = "crash-start"
 
+        channel = "md:ctp:default"
         topics = ["fut.tick:*"]
 
         async def on_start(self) -> None:
@@ -49,6 +49,7 @@ async def test_run_cancelled_still_calls_on_stop_and_close() -> None:
 
     class CancelMe(Strategy):
         session = "cancel-me"
+        channel = "md:ctp:default"
         topics = ["fut.tick:*"]
 
         async def on_start(self) -> None:
@@ -76,6 +77,7 @@ async def test_stop_inside_on_tick_does_not_self_lock() -> None:
 
     class StopOnTick(Strategy):
         session = "stop-on-tick"
+        channel = "md:ctp:default"
         topics = ["fut.tick:*"]
 
         async def on_tick(self, tick: dict) -> None:
@@ -108,6 +110,7 @@ async def test_stop_inside_on_start_does_not_self_lock() -> None:
 
     class StopOnStart(Strategy):
         session = "stop-on-start"
+        channel = "md:ctp:default"
         topics = ["fut.tick:*"]
 
         async def on_start(self) -> None:
@@ -145,25 +148,26 @@ async def test_strategy_place_order_forward_and_receipt() -> None:
             server.ws_url, rest_base=server.rest_url, token=DEFAULT_TEST_TOKEN
         )
         await asyncio.wait_for(started.wait(), timeout=5)
-        receipt = await s.place_order(
+        receipt = await s.client.place_order(
             account="acct1",
             inst="rb2705.SHFE",
             direction="buy",
+            offset="open",
             price=3200.0,
             volume=1,
         )
         assert isinstance(receipt, PlaceReceipt)
         assert receipt.account == "acct1" and receipt.volume == 1
         assert (receipt.client_order_id or "").startswith("trader_i-01/")
-        retried = await s.retry(receipt, price=3201.0)
+        retried = await s.client.retry_place_order(receipt.context)
         assert retried.client_order_id == receipt.client_order_id
+        assert retried.deduped is True
         await s.stop()
         await task
         assert s.client is None
 
 
-def test_strategy_public_annotations() -> None:
-    hints_po = typing.get_type_hints(Strategy.place_order)
-    assert hints_po["return"] is PlaceReceipt
-    hints_rt = typing.get_type_hints(Strategy.retry)
-    assert hints_rt["return"] is PlaceReceipt
+def test_strategy_does_not_forward_order_or_retry() -> None:
+    """W-6：Strategy 只调用其 client，不转发下单/重试/管理命令。"""
+    for name in ("place_order", "futures_order", "stock_order", "retry"):
+        assert not hasattr(Strategy, name), f"Strategy 仍转发 {name}"

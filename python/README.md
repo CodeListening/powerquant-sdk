@@ -13,16 +13,20 @@ PowerQuant 桌面端的官方 Python 策略库：把**连接、鉴权、订阅�
 > **0.4.0 BREAKING**：交易/账户 topic 去 asset 前缀——`order:<symbol>` / `trade:<symbol>` /
 > `position:<account>` / `account:<account>`（通配 `order:*` / `trade:*` / `position:*` /
 > `account:*`）；旧形 `{asset}.order:...` 等拒收，`fut.*` 通配不再罩住交易事件。新增
-> `delete_token(id)`（命令 `token_delete`，admin 级；物理删除、不留墓碑、id 可复用），与
+> `delete_token(id)`（命令 `token_delete`，admin 级；物理删除、不留墓碑；仅未用于下单的 id 可复用，已用于下单的 id 持久占用不可复用），与
 > `revoke_token(id)`（撤销并留墓碑）区分。旧代码请按 `CHANGELOG.md` 与
 > [`../docs/versioning.md`](../docs/versioning.md) 迁移。
 >
 > **0.3.0（历史 BREAKING）**：身份 = **token id**（订单 `source = strategy:<token-id>`）；
 > `ClientConfig` / `Strategy` 删除 `strategy_id` / `instance_id`，改用 `session`
-> （缺省自动生成）；`hello` 只发 `md_source`；WS 鉴权改子协议
+> （缺省自动生成）；WS 鉴权改子协议
 > `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（删除 `?token=`）；
 > REST 恒带 `Authorization: Bearer <token>`；新增 `subscribe(filter=...)` 与 token
-> 管理方法（`token_secret_get` 对应 `get_token_secret`）。
+> 管理能力（桌面「API 服务」页操作，SDK 不封装 token 管理方法）。
+>
+> **W-7 BREAKING**：删公开 `request`/`rest_get`/`rest_cmd`、token 六方法与 `get_strategies`；低层 `sync_init`/`sync_confirm` 内部化；`start` 改名 `connect`；账户域读/撤/按号查显式必填 `account`（`cancel_order(account, order_id)`）；`discover()` 固定 `GET /api/v1/discover` 严格校验（缺必填抛 `ProtocolError`）；`get_security_list` 改名 `get_instruments`。
+>
+> **公开面为平铺方法**（`connect()` / `discover()` / `get_bars()` / `ensure_md_subscribed()` / `place_order()` / `cancel_order(account, order_id)` 等）；桌面规格 §9 示例中的 `pq.market` / `pq.trading` 嵌套门面**非当前承诺**（未实现）。
 
 ## 安装
 
@@ -35,6 +39,8 @@ pip install powerquant-<版本>.tar.gz
 
 > PyPI 上架暂缓（观望中）：未来上架后包名已定 `powerquant`，届时
 > `pip install powerquant` 即可；当前请从 Release 附件或官网获取源码包。
+>
+> PowerQuant 桌面端下载：https://www.powerquant.top/download
 
 依赖仅 `websockets` + `httpx`（Python ≥ 3.10）。
 
@@ -42,7 +48,7 @@ pip install powerquant-<版本>.tar.gz
 
 - 交易/账户 topic 去 asset 前缀：`order:<symbol>` / `trade:<symbol>` / `position:<account>` / `account:<account>`
   （通配 `order:*` / `trade:*` / `position:*` / `account:*`）；旧形 `{asset}.order:...` 等拒收。
-- 新增 `delete_token(id)`（`token_delete`，物理删除、不留墓碑、id 可复用）；`revoke_token(id)`（撤销留墓碑）语义不变。
+- 新增 `delete_token(id)`（`token_delete`，物理删除、不留墓碑；仅未用于下单的 id 可复用，已用于下单的 id 持久占用不可复用）；`revoke_token(id)`（撤销留墓碑）语义不变。
 - 服务端幂等注册表镜像 `idem_state.json`：重启自动恢复；损坏/版本未知 fail-closed。
 - 完整迁移见 [`../docs/versioning.md`](../docs/versioning.md) 与 `CHANGELOG.md`。
 
@@ -54,6 +60,7 @@ from powerquant import Strategy
 
 
 class MaCross(Strategy):
+    channel = "md:ctp:default"          # 行情订阅须显式三段 gateway id
     session = "ma-cross/i-01"           # 会话/续传基线（缺省自动生成；非身份）
     topics = ["fut.tick:rb2705.SHFE", "order:*", "trade:*",
               "position:*", "account:*"]
@@ -64,7 +71,7 @@ class MaCross(Strategy):
         # 事件回调不会因不一致态暂停；下单由 SDK 一致性守卫拦截
         if not self.consistent:
             return
-        receipt = await self.place_order(
+        receipt = await self.client.place_order(
             account="你的账户名", inst="rb2705.SHFE",
             direction="buy", offset="open", order_type="gfd",
             price=tick["last"] - 5, volume=1,
@@ -91,16 +98,14 @@ if __name__ == "__main__":
 `readonly`）。**身份由 token id 承载**：该 token 下的订单 `source` 恒为
 `strategy:<token-id>`（不再有凭证绑定 `strategy_id` 的口径；归因只认 token id）。
 全部 API 面（含 `127.0.0.1`）一律鉴权：REST 走 `Authorization: Bearer`，WS 走握手
-子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`。token 管理
-（`create_token` / `get_tokens` / `update_token` / `get_token_secret` /
-`revoke_token` / `delete_token`）需 admin 级 token。
+子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`。token 管理在桌面「API 服务」页完成（需 admin 权限；SDK 自 W-7 起不再封装 token 管理方法）。
 
 ## SDK 替你管好的事（断线纪律写进行为，不只写在文档）
 
 | 事项 | SDK 行为 |
 |---|---|
 | 身份 / 鉴权 | 身份=token id（`source=strategy:<token-id>`）；REST 恒带 `Authorization: Bearer`；WS 手报 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>` |
-| 会话 | 重连自动 `hello`（只带 `md_source`，不声明身份）；`subscribe.session` 缺省自动生成、连接实例内稳定 |
+| 会话 | 重连自动 `hello`（空参数，不声明身份；`md_source` 已退役）；`subscribe.session` 缺省自动生成、连接实例内稳定 |
 | 订阅续传 | 自动 `subscribe(topics, session, last_seq[, filter])`；seq 基线跨重连续传 |
 | 订阅过滤 | `subscribe(filter=...)` / `Strategy.filter = {account?, asset?, kind?}`：字段内 OR、字段间 AND；pre-seq（被滤帧不耗 seq），切换 filter 须重订阅并触发 `full_resync` |
 | `gap.advice=replay` | 进入**不一致态**（`strategy.consistent == False`），吞完补发帧（`replay=true`）才恢复 |
@@ -108,11 +113,12 @@ if __name__ == "__main__":
 | 一致性守卫 | 不一致态（含启动校准失败）调用 `place_order` 直接拒 `InconsistentStateError` |
 | 幂等下单 | `client_order_id` 自动生成 `<session>/<yyyymmdd>/<rand6>/<seq:04d>`（session 中 `/` 洗为 `_`；rand6 跨重启防撞键）；同键重试只产生一笔柜台单（`deduped=true` 出声）；服务端幂等注册表镜像 `idem_state.json` 重启自动恢复，损坏/版本未知 fail-closed |
 | 分歧窗口 | 应答 `timeout/unreachable` 或本地请求超时/传输异常 → 自动按键查询对账（真实账户）；确认受理返回 `reconciled=True`；仍未知抛 `UnknownOutcome`——**绝不自动补发第二笔** |
-| 风控语义 | 拒单抛 `PlaceOrderError(code="risk_rejected")`，message 保留 `[gate] reason` 形态 |
-| 错误层次 | `CommandError` 基类（通用命令失败）；`PlaceOrderError` 订单专用；`GateDenied` REST 401/403 |
+| 风控语义 | 拒单抛 `PlaceOrderError(code="risk_rejected")`，message 保留 `[gate] reason` 形态；确定拒绝不自动重试 |
+| 订单单一入口 | `place_order` 唯一入口（无 `futures_order`/`stock_order` 糖衣，无公开 `sync_ticket` 入参，无默认 `offset="open"` 本地补齐）：`offset` 显式必填，`None` 表示 wire 不发键（股票由服务端按 direction 派生并过滤显式值）；`volume` 期货=手、股票=股；票据由 SDK 内部自动签票/续票（wire 只发 `ticket_id` 字符串，W-8 起拒对象票）；`receipt.context` 供 `retry_place_order` 同键同参重试（仅接受 `RetryContext`，拒绝仅键/覆盖参数）；Strategy 只调用 `self.client`，不转发下单/重试；客户端不提供 `close_position`/`flatten_all` |
+| 错误层次 | `CommandError` 基类（通用命令失败，统一 payload 字段 code/details/suggestion）；`PlaceOrderError` 订单专用；`GateDenied` REST 401/403（`CommandError` 子类）；`ChannelRequiredError` 本地参数异常（`PQError` 子类，非 `CommandError`） |
 | 心跳 | 服务端心跳帧自动忽略并刷新静默计时；入站帧静默超过 `ping_timeout` 判死重连（`0` 关闭，缺省 30s） |
-| 行情选源 | 策略类属性 `md_source`（缺省不带 → 服务端设置默认；显式 `auto`/`local`/`official`，非法值连接前拒）；`client.kline(..., limit=100, source=..., begin_date=..., end_date=...)` 透传历史查询参数（`limit=None` 省略键不截断；`count` 为弃用别名，与 `limit` 同传 `ValueError`；空结果 `ok` 空页 `bars: []`）；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
-| Token 管理（admin） | `client.create_token(id, name=..., permission=..., token=...)` / `get_tokens()` / `update_token(id, ...)` / `get_token_secret(id)`（明文唯一出声面，命令 `token_secret_get`）/ `revoke_token(id)` / `delete_token(id)`（物理删除、不留墓碑、id 可复用） |
+| 行情路由 / 历史源 | 策略类属性 `channel`（三段 gateway id，如 `md:ctp:default`；`topics` 含行情 topic 时必填，缺失/空白本地拒 `ChannelRequiredError`）；历史/快照改走显式实例：`client.get_bars(symbol, period="D1", channel="md:pq:default", limit=..., begin_date=..., end_date=...)` 与 `client.get_snapshots(symbols, channel=...)`（旧 `kline()`/`quote()` 与 `source` 参数已删；零历史行服务端回 `empty` → `CommandError(code="empty")`；最新 final bar 取同实例 `limit=1` 尾行）；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
+| Token 管理（桌面管理面） | 在桌面「API 服务」页创建/轮换/撤销 token（W-7 起 SDK 不封装 token 六方法与 `get_strategies`；公开通用 `request`/`rest_get`/`rest_cmd` 同步删除） |
 
 ## 交易自动登录后的常态
 

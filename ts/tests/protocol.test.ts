@@ -6,13 +6,16 @@ import {
   b64urlNoPad, buildHelloParams, buildSubscribeParams, newReqId, parseFrame,
   validateFilter, validatePattern, validateTopic, wsSubprotocols,
 } from "../src/protocol.js";
+import { rspErrorPayload } from "../src/errors.js";
 
 test("协议常量与服务端词表逐字一致", () => {
   assert.equal(ENVELOPE_VERSION, 1);
   assert.deepEqual(TOPIC_ASSETS, ["fut", "stock", "idx", "fund", "opt", "cont", "combo"]);
   assert.deepEqual(TOPIC_KINDS, ["tick", "bar", "order", "trade", "position", "account"]);
-  assert.equal(ERROR_CODES.length, 14);
+  assert.equal(ERROR_CODES.length, 16);
+  assert.ok(ERROR_CODES.includes("inconsistent"));
   assert.ok(ERROR_CODES.includes("trading_session_offline"));
+  assert.ok(ERROR_CODES.includes("unsupported"));
   assert.deepEqual(PERIODS, [
     "M1", "M2", "M3", "M4", "M5", "M10", "M15", "M30", "M45", "H1", "H2", "H3", "H4", "D1",
   ]);
@@ -53,19 +56,33 @@ test("parseFrame 容错畸形帧与畸形数值", () => {
   assert.equal(ev.ts, 0);
 });
 
+test("parseFrame 错误帧保留 code/details/suggestion", () => {
+  const rsp = parseFrame(JSON.stringify({
+    v: 1, type: "rsp", req_id: "r", cmd: "get_detail", ok: false,
+    error: { code: "unsupported", message: "m", details: { kind: "minute" }, suggestion: "s" },
+  }));
+  if (!rsp || !("ok" in rsp)) assert.fail("rsp frame expected");
+  assert.deepEqual(rsp.error, {
+    code: "unsupported", message: "m", details: { kind: "minute" }, suggestion: "s",
+  });
+  assert.deepEqual(rspErrorPayload({ error: { code: 1, details: [] } }), {
+    code: "unknown", message: "", details: null, suggestion: null,
+  });
+});
+
 test("newReqId 每次唯一", () => {
   const ids = new Set(Array.from({ length: 50 }, () => newReqId()));
   assert.equal(ids.size, 50);
 });
 
-test("buildHelloParams 只带 md_source / manifest（不声明身份）", () => {
+test("buildHelloParams 只带 manifest（不声明身份、无选源字段）", () => {
   assert.deepEqual(buildHelloParams(), {});
-  assert.deepEqual(buildHelloParams("official"), { md_source: "official" });
-  assert.deepEqual(buildHelloParams(""), {});
-  assert.deepEqual(buildHelloParams(undefined, { id: "demo-plugin" }), { manifest: { id: "demo-plugin" } });
-  const p = buildHelloParams("auto", { id: "p" });
+  assert.deepEqual(buildHelloParams(undefined), {});
+  assert.deepEqual(buildHelloParams({ id: "demo-plugin" }), { manifest: { id: "demo-plugin" } });
+  const p = buildHelloParams({ id: "p" });
   assert.equal("strategy_id" in p, false);
   assert.equal("instance_id" in p, false);
+  assert.equal("md_source" in p, false);
 });
 
 test("buildSubscribeParams 透传 filter / last_seq / channel", () => {

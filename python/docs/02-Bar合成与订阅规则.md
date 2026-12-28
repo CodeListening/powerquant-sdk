@@ -11,8 +11,8 @@
 由桌面端框架在本地把 M1 合成为你订阅的周期再推给你。** 你不需要（也不能）自己
 攒 tick、数分钟凑 bar——框架做合成，你只写 `on_bar` 的决策逻辑。
 
-- 续推行情用哪个源（本地 CTP / 远程行情服务器）由策略的 `md_source` 偏好决定
-  （用法与优先级见 `docs/01-行情订阅策略.md` §7），合成规则不变；
+- 续推行情用哪个通道由策略的显式 `channel`（三段 gateway id）决定
+  （用法见 `docs/01-行情订阅策略.md` §7），合成规则不变；
 - 订阅哪些周期、哪些合约，全部以显式 `topics` 为准（见 §2）。
 
 ## 2. 订阅与首根 bar
@@ -123,14 +123,11 @@ D1 按**交易日**分组，不是自然日：夜盘 21:00 起的 M1 归到**次
 - **final 每来源类每 `(symbol, period, ts)` 恰一根**；`auto`（合并流）按**先到者**上
   WS——同一 `ts` 只发一根，之后同 `ts` 的 final（含迟到的服务器权威根）不再向合并流
   重发，24h 内同 `ts` 的重复服务器 final 同样去重。本地根先到则服务器权威根只进读面
-  （`kline` / `latest_bar`），策略要权威 final 必须回读 REST（见文档一 §7.2），或让
+  （`get_bars`），策略要权威 final 必须回读 REST（见文档一 §7.2），或让
   会话走 `official` 拿定向补投。
-- **不同 md_source 收到的来源类不同**（`extra.src` 见 §4.3）：
-  - `auto`：合并流，先到者进入分发（最全）；未声明（缺省）落服务端设置默认 `market_data.md_source_default`（未设时才为 `auto` 合并流），显式 `auto` 压过设置默认；
-  - `local`：只收本地聚合根（`src=local`）与本地聚合 forming；
-  - `official`：只收服务器根（`src=server`）与服务器 forming；被压制的权威服务器根
-    （如本地根先到）会**定向补投**给 `official` 会话，故 `official` 恒拿到权威服务器根；
-  - `seed`（种子合并根）只进 `auto`。
+- **来源类看 `extra.src`**（`local` / `seed` / `server`，见 §4.3）：按显式 `channel`
+  订阅的通道实例下发的根/forming 各自标注来源；`hello.md_source` 选源已退役，
+  不再有合并流按偏好过滤。
 
 ### 4.2 完整性标记：`complete` 与 `first_tick_ts`
 
@@ -155,16 +152,15 @@ D1 按**交易日**分组，不是自然日：夜盘 21:00 起的 M1 归到**次
   整桶已收全。量类信号慎用，按 `complete` 与 `forming` 双门过滤。
 - **锚点去重前提**：两侧累计量须同一交易所口径——服务器 `last_cum_*` 等于其已计入该桶
   末帧的当日累计量额；`amount` 缺源帧按 fail-open。
-- **断线与重连**：偏好随会话承继（断开留存、重连续传）；偏好切换清补发窗，旧 seq 的
-  缺口按 `full_resync` 出声。
+- **断线与重连**：重连续传原会话；旧 seq 的缺口按 `full_resync` 出声。
 
 ### 4.3 代码示例
 
 ```python
 class Ma5(Strategy):
+    channel = "md:ctp:default"                # 行情订阅须显式三段 gateway id
     session = "ma5-demo/i-01"                 # 会话/续传基线（非身份）
     topics = ["fut.bar:rb2701.SHFE:M5"]      # 精确主题：要 forming 就订它
-    md_source = "auto"                        # 可选：显式锁定合并流（缺省不带）
 
     async def on_bar(self, bar):
         forming = bar.get("extra", {}).get("forming", False)
@@ -180,8 +176,8 @@ class Ma5(Strategy):
 
 断线后 SDK 自动重连续传；框架对 bar 订阅同样按 §2 的保证自动对齐当前桶后续推
 ——重连后首根 final bar 与全程在线逐字段一致（完整时）。重连瞬间无种子可用的首根为
-`complete=false`，按 4.3 丢弃。选源偏好在会话上承继；偏好若切换会清补发窗，旧 seq
-缺口按 `full_resync` 走 REST 快照校准（见 `docs/guide.md` §3）。
+`complete=false`，按 4.3 丢弃；旧 seq 缺口按 `full_resync` 走 REST 快照校准（见
+`docs/guide.md` §3）。
 
 ## 6. 量为何与直聚合一致
 
@@ -197,14 +193,12 @@ M1 里，所以高周期量 = 各 M1 量之和 = 当日累计量分段之和，�
   按 §4.3 丢弃即可，下一根完整 bar 起正常。
 - **`on_bar` 频率为什么这么高**：订阅 bar 即订阅 forming 更新，每 tick 一次（含仅
   `as_of_ts` 推进）是设计语义；只需最终信号时按 §4.3 只处理已结束帧。
-- **同一 `ts` 为什么只收到一根 final**：合并流先到者进入分发（每来源类每 ts 恰一根）；
-  要权威服务器根请用 `md_source="official"` 或回读 REST（`source="official"`）。
+- **同一 `ts` 为什么只收到一根 final**：每来源类每 ts 恰一根；要权威服务器根请回读 REST（`source="official"`）。
 - **为什么退订后不再收到 final**：退订即停供、不补发（§4.0）；读面仍有历史可查。
 - **只订了 `fut.bar:*` 为什么没有 forming**：forming 只在精确 bar 主题订阅下推送
   （§4.0）；要 forming 请订 `fut.bar:{symbol}:{period}`。
-- **local 会话能收到 forming 吗**：能。服务器 / 种子 forming 候选在场时，本地聚合
-  forming 会另行定向补投给 `local` 会话（两路各自节流）；`official` 只收服务器
-  forming；`auto` 只收当前最高优先级候选那一根。
+- **选源偏好**：`hello.md_source` 已退役；行情路由唯一口径 = 显式 `channel`（三段
+  gateway id）。`extra.src` 仍如实标注 `local` / `seed` / `server`。
 - **冷门合约某些分钟没有 bar**：无 tick 就无 M1，属正常；高周期 bar 由实际 M1 组成，
   不补零、不伪造。
 - **想用 7 分钟等自定义周期**：订阅 M1 后在 `on_bar` 里按 §3.1 的桶对齐规则自组合（§3.3）。

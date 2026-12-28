@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 
 import { PQClient, type PQClientOptions } from "../src/client.js";
 import { CommandError, PlaceOrderError, type Json } from "../src/errors.js";
-import { FakeWS, fakeFetch, okRsp, snapshotRsp, type FetchCall } from "../fixtures/helpers.js";
+import { FakeWS, fakeFetch, okRsp, snapshotRsp, syncRsp, type FetchCall } from "../fixtures/helpers.js";
 
-const ORDER = { account: "a", inst: "au2612.SHFE", direction: "buy", price: 300, volume: 1 };
+const ORDER = { account: "a", inst: "au2612.SHFE", direction: "buy", offset: "open", price: 300, volume: 1 };
 
 function channelFrame(code: string, channel = "ctp"): Json {
   return {
@@ -51,9 +51,25 @@ function wsClient(extra: Partial<PQClientOptions> = {}) {
     baseUrl: "http://127.0.0.1:9600",
     session: "silent-session",
     fetchImpl: fakeFetch(calls, (c) => {
+      const sync = syncRsp(c);
+      if (sync) return sync;
       if (c.url.includes("/api/v1/cmd")) {
         const body = JSON.parse(String(c.init.body)) as Json;
-        return okRsp({ state: "accepted", order_ref: "r1" }, String(body.cmd));
+        const cmd = String(body.cmd);
+        const p = (body.params ?? {}) as Json;
+        if (cmd === "place_order") {
+          return okRsp({
+            accepted: true, order_ref: "r1", client_order_id: p.client_order_id,
+            state: "accepted", source: "strategy:test",
+          }, cmd);
+        }
+        if (cmd === "get_order_by_client_id") {
+          return okRsp({
+            account: p.account, client_order_id: p.client_order_id,
+            order_ref: "r1", state: "accepted", source: "strategy:test",
+          }, cmd);
+        }
+        return okRsp({}, cmd);
       }
       return snapshotRsp(c);
     }),
@@ -66,7 +82,7 @@ function wsClient(extra: Partial<PQClientOptions> = {}) {
 
 test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复交易", async () => {
   const { client, calls, wsList } = wsClient({ token: "t1" });
-  const snapshots: Json[] = [];
+  const snapshots: import("../src/models.js").ResyncResult[] = [];
   client.addResyncHandler((s) => { snapshots.push(s); });
   await client.connect(["order:*"]);
   const ws = wsList[0];
@@ -75,7 +91,7 @@ test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复�
   assert.equal(client.silent, true);
   assert.equal(client.consistent, false);
   assert.equal(ws.closed, false);
-  await client.request("ping", {}, { transport: "ws" });
+  await (client as any).wsRequest("ping", {});
   assert.equal(ws.lastReq().cmd, "ping");
 
   const before = calls.length;
@@ -84,7 +100,7 @@ test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复�
     (e: unknown) => e instanceof PlaceOrderError && e.code === "trading_session_offline",
   );
   await assert.rejects(
-    () => client.getOrders(),
+    () => client.getOrders("acct1"),
     (e: unknown) => e instanceof CommandError && e.code === "trading_session_offline",
   );
   assert.equal(calls.length, before, "静默期间不发下单/交易查询");

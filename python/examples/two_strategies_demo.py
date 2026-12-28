@@ -19,11 +19,13 @@ from powerquant import PQClient, ClientConfig
 
 
 async def run_one(
-    token_id: str, token: str, inst: str, account: str, stop: asyncio.Event
+    token_id: str, token: str, inst: str, account: str, stop: asyncio.Event,
+    ws_url: str = "ws://127.0.0.1:9600/ws",
+    rest_base: str = "http://127.0.0.1:9600",
 ) -> None:
     cfg = ClientConfig(
-        ws_url="ws://127.0.0.1:9600/ws",
-        rest_base="http://127.0.0.1:9600",
+        ws_url=ws_url,
+        rest_base=rest_base,
         token=token,
         session=f"{token_id}/instance-01",
     )
@@ -37,15 +39,15 @@ async def run_one(
                 seen.append(source)
 
     client.add_event_handler(on_event)
-    await client.start(["order:*", "account:*"])
+    await client.connect(["order:*", "account:*"])
     print(f"[{token_id}] 在线（identity={client.identity}）")
 
     while not stop.is_set():
         await asyncio.sleep(0.5)
         try:
-            rows = await client.get_strategies()
-            mine = [r for r in rows if r.get("token_id") == token_id]
-            print(f"[{token_id}] 连接快照: {mine}")
+            rows = await client.get_orders(account)
+            mine = [r for r in rows if r.get("source") == f"strategy:{token_id}"]
+            print(f"[{token_id}] 本账户本 token 归因订单: {len(mine)} 行")
         except Exception as exc:  # noqa: BLE001
             print(f"[{token_id}] 查询失败: {exc}")
     await client.close()
@@ -59,13 +61,17 @@ async def main() -> None:
     ap.add_argument("--id-b", default="strategy-b", help="token B 的 id（归因 strategy:<id>）")
     ap.add_argument("--inst", default="au2612.SHFE")
     ap.add_argument("--account", default="你的账户名")
+    ap.add_argument("--ws", default="ws://127.0.0.1:9600/ws")
+    ap.add_argument("--rest", default="http://127.0.0.1:9600")
     args = ap.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
     stop = asyncio.Event()
     tasks = [
-        asyncio.create_task(run_one(args.id_a, args.token_a, args.inst, args.account, stop)),
-        asyncio.create_task(run_one(args.id_b, args.token_b, args.inst, args.account, stop)),
+        asyncio.create_task(run_one(args.id_a, args.token_a, args.inst, args.account, stop,
+                                    args.ws, args.rest)),
+        asyncio.create_task(run_one(args.id_b, args.token_b, args.inst, args.account, stop,
+                                    args.ws, args.rest)),
     ]
     try:
         await asyncio.gather(*tasks)

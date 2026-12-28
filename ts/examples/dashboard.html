@@ -67,7 +67,7 @@
     <div class="hint">最多保留最近 60 条；行情由 WS 事件流推送，命令/查询走 REST。</div>
   </section>
   <section>
-    <h2>账户状态（GET /api/v1/accounts + account:*）</h2>
+    <h2>账户状态（GET /api/v1/discover 可见账户 + account:*）</h2>
     <div id="accountBox" class="scroll"><pre>尚未连接</pre></div>
     <div class="hint" id="consistency">一致性：—</div>
   </section>
@@ -168,12 +168,12 @@ async function connect() {
   });
 
   try {
-    await client.connect(["fut.tick:*", "account:*"]); // WS 只做 hello/subscribe 与事件接收
+    await client.connect(["fut.tick:*", "account:*"], undefined, "md:ctp:default"); // 行情订阅须显式 channel（改为本机实际通道）；WS 只做 hello/subscribe 与事件接收
     if (state.client !== client) return;
     $("connectBtn").disabled = true;
     $("disconnectBtn").disabled = false;
     setStatus("已连接", "ok");
-    const accounts = await client.getAccounts(); // 命令/查询走 REST
+    const accounts = (await client.discover()).accounts; // 只读展示当前凭证可见账户
     if (state.client !== client) return;
     state.accounts = Array.isArray(accounts) ? accounts : [];
     renderAccounts();

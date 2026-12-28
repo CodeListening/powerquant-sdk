@@ -26,10 +26,10 @@ async def main() -> None:
         ClientConfig(ws_url=args.ws, rest_base=args.rest, token=args.token,
                      session="readonly-probe/i-01")
     )
-    await client.start(["account:*"], resync_on_start=False)
+    await client.connect(["account:*"], resync_on_start=False)
 
     # ① 只读查询放行
-    accounts = await client.get_accounts()
+    accounts = await client.get_accounts("你的账户名")
     print(f"readonly GET accounts → 200 ok（{len(accounts)} 行）")
 
     # ② 下单走 REST POST /api/v1/cmd（与 GET 查询同一鉴权闸）→ 403 GateDenied
@@ -40,9 +40,8 @@ async def main() -> None:
     except GateDenied as exc:
         print(f"readonly 下单 → 拒绝 [{exc.code}]（预期行为）")
     try:
-        await client.rest_cmd("place_order", {"account": "你的账户名", "inst": "au2612.SHFE",
-                                              "direction": "buy", "offset": "open",
-                                              "order_type": "gfd", "price": 1.0, "volume": 1})
+        await client.place_order(account="你的账户名", inst="au2612.SHFE", direction="sell",
+                                 offset="open", order_type="gfd", price=1.0, volume=1)
     except GateDenied as exc:
         print(f"REST 只读下单 → 403 [{exc.code}]（预期行为）")
     await client.close()

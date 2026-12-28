@@ -12,10 +12,11 @@ const client = new PQClient({
 await client.connect(["order:*", "trade:*"]);
 
 const receipt = await client.placeOrder({
-  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", price: 3000, volume: 1,
+  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", offset: "open",
+  price: 3000, volume: 1,
 });
 console.log(receipt.orderRef, receipt.clientOrderId, receipt.source, receipt.state); // 受理 ≠ 成交
 
 const row = await client.getOrderByClientId("你的账户名", String(receipt.clientOrderId));
-if (typeof row.order_id === "string") await client.cancelOrder(row.order_id);
+if (typeof row.order_id === "string") await client.cancelOrder("你的账户名", row.order_id);
 await client.close();

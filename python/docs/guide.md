@@ -8,8 +8,8 @@
 subscribe / unsubscribe / ping。启动校准顺序为**先建流、后快照、成功才一致**：
 
 ```
-run() → WS 连接（子协议 pq.v1, pq-token.<base64url(token)>）→ hello（仅 md_source）
-      → subscribe（session 基线 / 可选 filter / gap 判定）
+run() → WS 连接（子协议 pq.v1, pq-token.<base64url(token)>）→ hello（空参数）
+      → subscribe（topics + 显式 channel / session 基线 / 可选 filter / gap 判定）
       → 无缺口/续传完 → REST 快照校准（accounts/positions/orders 三路全成）
       → consistent=True → on_start()（一致态就绪，允许下单）
       → on_tick / on_bar / on_order / on_trade / on_position / on_account   …
@@ -43,10 +43,10 @@ run() → WS 连接（子协议 pq.v1, pq-token.<base64url(token)>）→ hello�
 ## 2. 下单范式（幂等 + 一致性 + 风控）
 
 ```python
-receipt = await self.place_order(
+receipt = await self.client.place_order(
     account="你的账户名",            # 必填：桌面端在册账户名
     inst="rb2705.SHFE",        # canonical 形态（品种月份在前）
-    direction="buy", offset="open",
+    direction="buy", offset="open",   # offset 显式必填（无默认 open 本地补齐）
     order_type="gfd",          # gfd/fak/fok/market
     price=3200.0, volume=1,    # 市价单：order_type="market", price=None（线缆 0.0）
     client_order_id=None,      # 缺省自动生成；断线重放场景显式传入同一键
@@ -56,23 +56,35 @@ receipt = await self.place_order(
 - **受理 ≠ 成交**：`receipt.state == "accepted"` 只表示过了风控进柜台；
   终态在 `on_order`（`status ∈ {filled, cancelled, rejected, risk_rejected}` 为终态）。
 - **幂等键**：自动生成 `<session>/<yyyymmdd>/<rand6>/<seq:04d>`（rand6 见 api.md
-  「幂等键」）；`receipt` 带原单参数（`account/inst/direction/offset/order_type/
-  price/volume`），`self.retry(receipt)` 无 overrides 完整还原原单，只换显式覆盖项。
-- **幂等**：同 `client_order_id` 重试（`self.retry(receipt, price=...)` 或带同键
-  `place_order`）不会产生第二笔柜台单；不同策略身份撞同键会被服务端拒。服务端幂等
+  「幂等键」）；`receipt.context` 为原单重试上下文（原账户 / 原 `client_order_id` /
+  原订单参数）。
+- **幂等与重试**：同 `client_order_id` 重试（`client.retry_place_order(receipt.context)`）
+  不会产生第二笔柜台单；不同策略身份撞同键会被服务端拒。服务端幂等
   注册表镜像持久化在数据目录 `idem_state.json`，桌面端重启自动恢复；文件损坏/版本
-  未知时 fail-closed（拒绝带幂等键下单并出声），不要换新键绕过。
-- **分歧窗口**：服务端 `timeout/unreachable` 或本地请求超时/传输异常均自动按键
-  查询对账（使用真实下单账户）；仍未知抛 `UnknownOutcome`，捕获后先
-  `await self.client.get_order_by_client_id(account, cid)` 复核，再决定是否
-  `self.retry(cid, ...)`。**永不换新键补发**。
+  未知时 fail-closed（拒绝带幂等键下单并出声），不要换新键绕过。重试只接受本客户端
+  SDK 签发且未改写的 `RetryContext` 冻结快照（改回执/复制/重建/改键/换账户/改价均被拒，
+  零请求）；显式重试强制走完整签票流程（有效 WS 连接下也不复用旧票），普通新单仍复用有效票。
+  显式 `client_order_id` 须为 1~128 UTF-8 字节且不含任何空白（含 U+0085；空串/全空白/首尾空白/超长在首次签票前拒；
+  schema 写 128 字符，服务端 Rust 按字节限，以字节为准）；仅省略时自动生成，自动键同样过此校验（含空白/超长 session 前缀清洗/截断并追加 8 位哈希）。
+- **分歧窗口**：服务端 `timeout/unreachable` 或本地请求超时/传输异常（含发单后回包截断/
+  读体超时、应答缺必要字段或回显键/对账行身份错配）均自动按键对账（使用真实下单账户）；
+  对账查到 `rejected`/`risk_rejected` 按确定拒绝抛 `PlaceOrderError`（不引导重试），
+  同键重放 `deduped=true` 且 `state=unknown` 仍抛未知、`state=rejected` 按拒绝抛；仍未知抛
+  `UnknownOutcome`（携带同一 `exc.context` 与 `client_order_id`），捕获后先
+  `await self.client.get_order_by_client_id(exc.context.account, exc.client_order_id)` 复核，
+  再用 `await self.client.retry_place_order(exc.context)` 同键同参重试。**永不换新键补发**；
+  未决期间策略应冻结原意图（保留原账户/原键/原参数），不得由后续信号生成新键。
 - **风控拒**：`PlaceOrderError.code == "risk_rejected"`，`message` =
-  `[gate名] 原因`（如 `[order_volume] 手数超限`）——按码分流，不要解析文案。
+  `[gate名] 原因`（如 `[order_volume] 手数超限`）——按码分流，不要解析文案；确定拒绝不重试。
 - **权限拒**：REST 401/403 抛 `GateDenied`（`unauthorized` / `forbidden`，如只读凭证
   触写）；`PlaceOrderError` 仅订单命令失败。二者都是 `CommandError` 子类。
-- **平仓助手**：`self.client.close_position(account, inst, volume=None)` 查持仓
-  自动定方向/offset/手数（缺省市价单；无持仓抛 `CommandError`）；
-  `self.client.flatten_all()` 为 **Beta**。
+- **单一入口**：`place_order` 是唯一订单入口（无 `futures_order` / `stock_order` 糖衣）：
+  `offset` 显式必填，`None` 表示 wire 不发 `offset` 键（股票由服务端按 direction 派生并
+  过滤显式 offset），期货须显式传词表值（`open`/`close`/`close_today`/`close_yesterday`）；
+  `volume` 单位期货=手、股票=股；票据由 SDK 内部自动签票/续票，无公开 `sync_ticket` 入参。
+  Strategy 不转发下单/重试命令，一律走 `self.client`。
+- **平仓**：客户端不再提供 `close_position` / `flatten_all`；持仓规则与执行真源在服务端，
+  平仓单由策略用 `place_order` 显式传方向、`offset` 与手数。
 
 ## 3. 一致性纪律（SDK 已执法）
 
@@ -94,49 +106,104 @@ receipt = await self.place_order(
   （`fut.tick:<symbol>` / `fut.bar:<symbol>:<period>`）。
 - `strategy_id` / `instance_id` 已退役；策略类只保留 `session`（断线续传基线，
   缺省自动生成）与可选 `filter`（订阅过滤）。
-- `hello` 不再声明身份，只携带 `md_source`（插件面另带 `manifest`）。
+- `hello` 不再声明身份，只带可选 `manifest`（插件面）；`md_source` 已退役（未知键 fail-closed `malformed`）。
 - 鉴权恒开（含 loopback）：REST 请求恒带 `Authorization: Bearer <token>`；WS 握手
   报价 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（SDK 自动完成，
   无 `?token=`）。
-- token 管理命令（`create_token` / `get_tokens` / `update_token` /
-  `get_token_secret` / `revoke_token` / `delete_token`）仅 admin 级 token 可调；
-  `get_token_secret` 是唯一明文出声面。每张 token 独立撤销；撤销后 SDK 下一请求
+- token 的创建、轮换、查看明文与撤销均在桌面「API 服务」页（admin 管理面）操作，
+  **SDK 不封装 token 管理方法**（W-7 收敛）。每张 token 独立撤销；撤销后 SDK 下一请求
   收到 `unauthorized`（REST 401）/ WS 拒绝升级。
 - 订阅过滤 `filter = {"account": [...], "asset": [...], "kind": [...]}`：字段内 OR、
   字段间 AND；pre-seq（被滤帧不耗 seq、不入补发窗）；切换 filter 必须重订阅
   （`subscribe(topics, filter=...)`），触发 `full_resync` 校准。
 
-## 5. 行情选源（`md_source`）与历史查询 `source`
+## 5. 行情路由与历史查询 `source`
 
-策略类属性 `md_source`（缺省 `None` = hello 不带该键 → 落服务端设置默认
-`market_data.md_source_default` → 未设则合并流 `auto`）：
+策略类属性 `channel`（三段 gateway id，如 `"md:ctp:default"`；`topics` 含行情 topic
+时必填，缺失/空白本地抛 `ChannelRequiredError`、不发帧；`hello.md_source` 选源已退役）：
 
 ```python
-class OfficialOnly(Strategy):
-    md_source = "official"    # "auto"（显式锁定合并流）/ "local" / "official"
+class CtpTickStrategy(Strategy):
+    channel = "md:ctp:default"    # 行情的唯一路由口径（三段 gateway id）
 ```
 
-- 优先级：显式 `subscribe{channel}` > `hello.md_source`
-  （`auto`/`local`/`official` 都算显式）> 服务端设置默认 > 合并流 `auto`；
-  显式 `channel` 压过 `md_source`，且 bar 帧不投递（通道过滤只作用 tick）。
-- `local` 只收本地聚合源 tick / 根 / forming；`official` 只收远程服务器源 tick / 根 /
-  forming，且权威服务器根始终到手（迟到的会定向补投）；`auto` 合并流、同 `ts` 先到者
-  一根；`seed` 合并根只进 `auto`。
-- 客户端词表校验：非法 `md_source` 在连接前抛 `ValueError`，不发 hello（空串视同
-  未带）；hello 应答不回显偏好。bar 的 `extra.src`（`local`/`seed`/`server`）供核验。
-- 非行情帧不受选源约束；偏好随会话承继，缺口续传同 §3。
+- 行情路由唯一口径 = 显式三段 `channel`：裸 label / 两段 / 旧别名（`official`、
+  `ctp-default` 等）由服务端拒为 `malformed`「通道不存在」，无隐式兜底；纯交易 topic
+  可省略 `channel`。
+- bar 的 `extra.src`（`local`/`seed`/`server`）仍如实标注来源类，供核验。
+- 非行情帧不受通道过滤约束。
 
-历史查询 `self.client.kline(symbol, period="M1", limit=100, source=None, *, begin_date=None, end_date=None, count=None)`（REST
-`/api/v1/kline`；`limit` 缺省 100、`None` 省略键 = 不截断；`begin_date`/`end_date`
-为 epoch 毫秒半开区间 `[begin, end)`；旧 `count` 为弃用别名，≥1 minor，与 `limit`
-显式同传抛 `ValueError`；`/api/v1/latest_bar` 用 `rest_get` 带同名参数，SDK 无
-`latest_bar` 便捷封装）：`source` 缺省不带 = `auto`（本地优先回源链）；`official` = 只查服务器
-（不读本地窗，未连接 = 缺口如实 + 提示）；`local` = 只读本地窗与叠加根，不触发回源。
-`meta.source`（`memory`/`server`/`mixed`）语义不变；词表外客户端 `ValueError`；
-无 bar 返回 `ok` 空页（`bars: []`，`actual_begin_ts`/`actual_end_ts` 为 `None`），不再抛 `empty`。
-详见 `docs/01-行情订阅策略.md` §7。
+W-5 起历史/快照读面统一走显式实例（旧 `kline()` / `quote()` 与 `source` 参数已删）：
+`self.client.get_bars(symbol, period="D1", *, channel="md:pq:default", limit=None, begin_date=None, end_date=None)`
+（`channel` 必填三段 gateway id；`limit` 正整数、`begin_date`/`end_date` 为 epoch 毫秒半开 `[begin, end)`；
+零历史行服务端回 `empty`，SDK 抛 `CommandError(code="empty")`；最新 final bar 取同实例 `limit=1` 尾行）
+与 `self.client.get_snapshots(symbols, *, channel=...)`（应答 `snapshots`）。
+`meta.source`（`memory`/`server`/`mixed`）语义不变。详见 `docs/01-行情订阅策略.md` §7。
 
-## 6. 示例
+## 6. A股行情查询与能力发现（S4）
+
+统一门面 `PQClient` 新增九方法（含 QTICK `get_detail`、发现面 `discover`），均走 `POST /api/v1/cmd`、原样返回应答 `data` 的 dict（`discover()` 为 dict 直透 + 属性访问）；公开面为平铺方法，无 `pq.market` / `pq.trading` 嵌套门面（桌面规格 §9 嵌套门面**非当前承诺**）：
+`ensure_md_subscribed(symbols, *, channel=None, source=None)`、`get_bars(symbol,
+period="D1", *, channel=None, limit=None, begin_date=None, end_date=None)`、
+`get_snapshots(symbols, *, channel=None)`、
+`get_detail(symbol, kind="tick", *, channel=None, begin_ts=None, end_ts=None, limit=None)`、
+`get_instruments(*, channel=None, market=None, kind=None, q=None, limit=None,
+offset=None)`、`get_f10(symbol, *, channel=None, section=None)`、`get_finance(symbol,
+*, channel=None)`、`get_xdxr(symbol, *, channel=None)`、`get_channel_caps(*,
+channel=None)`。旧 `kline(...)` / `quote(...)` 已删除。
+
+除 `get_channel_caps` 外各方法的 `channel` 恒必填：只认显式参数，缺失/空白本地抛
+`ChannelRequiredError`（不发请求；不再有 `default_channel` 默认通道配置）；
+`channel` 唯一口径为三段 gateway id `md:<type>:<label>`（内置
+`md:stock-local1:default` / `md:stock-local2:default`，裸 label / 两段 / 旧别名由
+服务端回 `malformed`「通道不存在」、SDK 以 `CommandError` 透出）。切换供数方只改
+`channel` 参数、方法签名不变。
+
+```python
+cfg = ClientConfig(ws_url="ws://127.0.0.1:9600/ws")
+client = PQClient(cfg)
+await client.get_finance("600519.SH", channel="md:stock-local1:default")  # 显式三段 id
+```
+
+`get_channel_caps` 忠实直通（每次直取服务端应答、无缓存、不做字段解释/过滤/合成），
+无参列举全部、不套默认 channel，显式 `channel=""`/空白本地拒。
+`discover()`（唯一公开发现入口，固定走 `GET /api/v1/discover`）返回 `DiscoverResult`
+（`dict` 子类，应答 `data` 原样直通 + `.count`/`.channels`/`.accounts`/`.permissions` 属性访问）；
+缺必填键或类型错抛本地 `ProtocolError`（不静默零行降级）；`channels`/`accounts`/`permissions`
+由服务端按 token 档位裁剪（readonly 账户空表、trade 仅启用账户、admin 全量），SDK 不二次过滤，
+合法空表不抛；老桌面端未知命令 `malformed` 原样透传 `CommandError`（仅 `code="unsupported"` 抛 `UnsupportedFeature`）。
+`ensure_md_subscribed` 亦忠实直发 `md_subscribe`，不预检 caps，服务端无能力/无通道/
+畸形参数按既有错误透传。`subscribe(topics, *, channel=None)` / `connect(..., channel=None)` 的
+`channel` 条件必填：含行情 topic（tick/bar/市场通配或 `*`）时须显式传三段 gateway id，
+缺失/空白本地拒、不发帧；纯交易/账户 topic 可省略（真源 `subscribe.params.json`）。
+`get_bars` 纳入 `channel` 必填（显式选源，缺能力直接报错、不回退）。未选 channel 抛 `ChannelRequiredError`（`PQError` 子类，非 `CommandError`），
+与 `UnsupportedFeature`（仅目标通道/服务端回 `code="unsupported"`，`CommandError` 子类）
+及 `ProtocolError`（SDK 本地 DTO 形状错）严格区分；`get_bars` 零历史行服务端回 `empty`（`CommandError`），
+不再返回成功空页。
+交易面只保留单一 `place_order` / `retry_place_order`（无糖衣、无客户端 `close_position` /
+`flatten_all`）；其余 `stock_*` 方法组仅登记路线图；详见 `docs/api.md` 与
+仓库 `docs/contract.md`「A股行情查询与能力发现」。
+
+### 原生 bar 订阅（服务端/框架合成）
+
+SDK 不做 tick→bar 合成；需要 bar 时直接订阅服务端原生 bar topic，框架按周期合成并推
+final/forming 帧，`on_bar` 原样收到服务端帧 `data`（`forming` / `complete` / `src` 等语义见
+`docs/02-Bar合成与订阅规则.md` §4）；权威历史用 `get_bars`：
+
+```python
+class BarStrategy(Strategy):
+    channel = "md:ctp:default"
+    topics = ["fut.bar:rb2701.SHFE:M5"]      # 精确主题：forming/final 都推
+
+    async def on_bar(self, bar):
+        if bar.get("extra", {}).get("forming"):
+            return                               # 运行中快照：只更新本地状态
+        if not bar.get("extra", {}).get("complete", True):
+            return                               # 半截桶：丢弃
+        ...
+```
+
+## 7. 示例
 
 | 文件 | 演示 |
 |---|---|
@@ -145,3 +212,17 @@ class OfficialOnly(Strategy):
 | `examples/place_and_cancel.py` | 模拟下单/撤单监控流程（仅日志，不下真单） |
 | `examples/two_strategies_demo.py` | 两 token 同账户并存、归因各自独立（`strategy:<token-id>`） |
 | `examples/readonly_gate.py` | 只读 token 下单被拒（REST 403 → `GateDenied`） |
+
+### 账户域与连接命名（W-7）
+
+- 连接统一用 `client.connect(...)`（Python 原 `start` 已删，无别名；`Strategy.run` 内部亦调 `connect`）。
+- 账户域查询/交易读/撤单全部显式传非空 `account`：`cancel_order(account, order_id)`、
+  `get_order(account, order_id)`、`get_order_by_client_id(account, client_order_id)`、
+  `get_positions(account)`、`get_position_details(account)`、`get_orders(account, status=None, source=None)`、
+  `get_trades(account)`、`get_account_instruments(account, channel)`（另必填 `channel`，返回 `instruments` 行数组）、
+  `get_funds(account)` / `get_accounts(account)`（后者返回资金视图 `AccountView` 而非账户配置档案）。
+- 服务端对 `cancel_order` / `get_order` 校验订单归属：跨账户撤单回 `malformed`（与「无此在挂订单」同文案，0 存在性泄漏、
+  `details` 只回显请求方 `account`），跨账户查询回 `empty`；SDK 本地先拒空白/缺省 `account`（抛 `ValueError`、零网络）。
+- 具名校准用 `await client.resync(account, reason="manual")` 返回 `ResyncResult`；回调事件注解已对应
+  `Tick` / `Bar` / `Order` / `Trade` / `PositionSnapshot` / `AccountView` 等 canonical `TypedDict`
+  （运行时仍为原 dict，`Tick` 五档平铺 `bid_price1` 等不 reshape，`extra` 原样保留）。

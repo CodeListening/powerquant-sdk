@@ -6,9 +6,18 @@
  */
 
 import {
-  CommandError, GateDeniedError, InconsistentStateError, PlaceOrderError,
-  PQError, UnknownOutcomeError, rspErrorPayload, type Json,
+  ChannelRequiredError, CommandError, GateDeniedError, InconsistentStateError,
+  PlaceOrderError, PlaceOrderInconsistentError, ProtocolError, PQError, SyncInconsistentError,
+  UnknownOutcomeError, UnsupportedFeatureError, rspErrorPayload, type Json,
 } from "./errors.js";
+import {
+  ACCOUNT_INSTRUMENT_REQUIRED_KEYS, ACCOUNT_VIEW_REQUIRED_KEYS, ORDER_REQUIRED_KEYS,
+  POSITION_DETAIL_REQUIRED_KEYS, POSITION_ROW_REQUIRED_KEYS, SECURITY_ROW_REQUIRED_KEYS,
+  TRADE_REQUIRED_KEYS, parseDiscover, requireOneRow, rowsOf,
+  type AccountInstrument, type AccountView, type DiscoverResult, type Order,
+  type PositionDetail, type PositionRow, type ResyncResult, type SecurityListPage,
+  type Trade,
+} from "./models.js";
 import {
   ENVELOPE_VERSION, buildHelloParams, buildSubscribeParams, newReqId, parseFrame,
   validateFilter, validatePattern, wsSubprotocols,
@@ -18,8 +27,10 @@ import { createClientOrderIdGenerator } from "./idempotency.js";
 
 const DIVERGENT_CODES = new Set(["timeout", "unreachable", "http_502", "http_503", "http_504"]);
 const MD_SOURCES = new Set(["auto", "local", "official"]);
-const WS_COMMANDS = new Set(["hello", "subscribe", "unsubscribe", "ping"]);
 const ACCEPTED_STATES = new Set(["accepted", "submitted", "reported", "filled", "part_filled"]);
+const REJECTED_STATES = new Set(["rejected", "risk_rejected"]);
+const KNOWN_ORDER_STATES = new Set([...ACCEPTED_STATES, "cancelled"]);
+const CHANNEL_REQUIRED_MSG = '未指定 channel：行情调用须显式传入 channel（三段 gateway id，如 "md:stock-local1:default" / "md:stock-local2:default"）';
 
 export interface PQClientOptions {
   baseUrl: string;
@@ -29,34 +40,31 @@ export interface PQClientOptions {
   session?: string;
   requestTimeoutMs?: number;
   pingTimeoutMs?: number;
-  mdSource?: string;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string, protocols?: string | string[]) => WebSocket;
-}
-
-export interface TokenCreateParams {
-  id: string;
-  name?: string;
-  permission?: string;
-  token?: string;
-}
-
-export interface TokenUpdateParams {
-  id: string;
-  name?: string;
-  permission?: string;
-  token?: string;
 }
 
 export interface PlaceOrderParams {
   account: string;
   inst: string;
   direction: string;
-  offset?: string;
+  /** 显式必填（无默认 open 本地补齐）；null = wire 不发 offset 键（股票省略由服务端派生）。 */
+  offset: string | null;
   orderType?: string;
   price?: number | null;
   volume: number;
   clientOrderId?: string;
+}
+
+export interface RetryContext {
+  readonly account: string;
+  readonly clientOrderId: string;
+  readonly inst: string;
+  readonly direction: string;
+  readonly offset: string | null;
+  readonly orderType: string;
+  readonly price: number | null;
+  readonly volume: number;
 }
 
 export interface PlaceReceipt {
@@ -70,21 +78,22 @@ export interface PlaceReceipt {
   account: string;
   inst: string;
   direction: string;
-  offset: string;
+  offset: string | null;
   orderType: string;
   price: number | null;
   volume: number;
+  context: RetryContext;
 }
 
 export type EventHandler = (event: Event) => void | Promise<void>;
-export type ResyncHandler = (snapshot: Json) => void | Promise<void>;
+export type ResyncHandler = (snapshot: ResyncResult) => void | Promise<void>;
 export type StateHandler = (consistent: boolean) => void | Promise<void>;
 
 interface OrderParams {
   account: string;
   inst: string;
   direction: string;
-  offset: string;
+  offset: string | null;
   orderType: string;
   price: number | null;
   volume: number;
@@ -139,37 +148,138 @@ function str(v: unknown): string {
 
 function wireParams(p: OrderParams): Json {
   return {
-    account: p.account, inst: p.inst, direction: p.direction, offset: p.offset,
-    order_type: p.orderType, price: p.price ?? 0, // 服务端 market 单 0 = 参考最新价
+    account: p.account, inst: p.inst, direction: p.direction,
+    ...(p.offset !== null ? { offset: p.offset } : {}),
+    order_type: p.orderType, price: p.price ?? 0, // 仅市价 null 补 0；显式限价 0 保留
     volume: p.volume, client_order_id: p.clientOrderId,
   };
 }
 
-function receiptOf(data: Json, p: OrderParams, reconciled = false): PlaceReceipt {
+function contextOf(p: OrderParams): RetryContext {
+  return Object.freeze({
+    account: p.account, clientOrderId: p.clientOrderId, inst: p.inst,
+    direction: p.direction, offset: p.offset, orderType: p.orderType,
+    price: p.price, volume: p.volume,
+  });
+}
+
+const RETRY_CONTEXT_KEYS = [
+  "account", "clientOrderId", "inst", "direction", "offset", "orderType", "price", "volume",
+] as const;
+
+function isRetryContext(ctx: unknown): ctx is RetryContext {
+  if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return false;
+  const own = Object.keys(ctx as Record<string, unknown>);
+  if (own.length !== RETRY_CONTEXT_KEYS.length) return false;
+  const rec = ctx as Record<string, unknown>;
+  if (!RETRY_CONTEXT_KEYS.every((k) => Object.prototype.hasOwnProperty.call(ctx, k) && own.includes(k))) {
+    return false;
+  }
+  return typeof rec.account === "string" && !!rec.account.trim() &&
+    typeof rec.clientOrderId === "string" && !!rec.clientOrderId.trim() &&
+    typeof rec.inst === "string" && !!rec.inst.trim() &&
+    typeof rec.direction === "string" && !!rec.direction.trim() &&
+    (rec.offset === null || typeof rec.offset === "string") &&
+    typeof rec.orderType === "string" && !!rec.orderType.trim() &&
+    (rec.price === null || typeof rec.price === "number") &&
+    typeof rec.volume === "number";
+}
+
+const WS_RE = /[\s\u0085]/;
+/** Rust `char::is_whitespace`（White_Space）——JS trim() 不判 U+0085。 */
+const RUST_BLANK_RE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
+const isBlank = (s: unknown): boolean => typeof s !== "string" || RUST_BLANK_RE.test(s);
+const keyEncoder = new TextEncoder();
+
+function validateClientOrderId(cid: unknown): string {
+  if (typeof cid !== "string") {
+    throw new PQError("clientOrderId 须为 1~128 字节（UTF-8）且不得含空白（省略则自动生成）");
+  }
+  const bytes = keyEncoder.encode(cid).length;
+  if (bytes < 1 || bytes > 128 || WS_RE.test(cid)) {
+    throw new PQError("clientOrderId 须为 1~128 字节（UTF-8）且不得含空白（省略则自动生成）");
+  }
+  return cid;
+}
+
+function receiptOf(
+  data: Json, p: OrderParams, context: RetryContext, reconciled = false,
+): PlaceReceipt {
   return {
     orderRef: str(data.order_ref),
-    clientOrderId: str(data.client_order_id ?? p.clientOrderId) || null,
-    state: str(data.state ?? "accepted"),
+    clientOrderId: p.clientOrderId,
+    state: str(data.state),
     source: str(data.source),
     deduped: data.deduped === true,
     reconciled,
     raw: data,
     account: p.account, inst: p.inst, direction: p.direction,
     offset: p.offset, orderType: p.orderType, price: p.price, volume: p.volume,
+    context,
   };
 }
 
-async function errMsg(rsp: Response): Promise<string> {
+function rejectedOrderError(
+  state: string, p: OrderParams, row: Json | null = null, deduped = false,
+): PlaceOrderError {
+  const details: Json = {
+    account: p.account, op: "place_order",
+    reason: `订单已拒绝（state=${state}）`,
+    client_order_id: p.clientOrderId, state,
+  };
+  if (row) {
+    for (const k of ["order_ref", "order_id"]) {
+      if (row[k] != null) details[k] = row[k];
+    }
+  }
+  if (deduped) details.deduped = true;
+  return new PlaceOrderError(state, `订单已拒绝（state=${state}）`, p.clientOrderId, details);
+}
+
+/** 校验 place_order 受理/重放应答；缺字段或回显错配返回 null（交按键对账）。 */
+function parsePlaceResponse(
+  data: Json, p: OrderParams, context: RetryContext,
+): PlaceReceipt | null {
+  if (data.accepted !== true) return null;
+  if (typeof data.order_ref !== "string" || !data.order_ref) return null;
+  if (typeof data.state !== "string" || !data.state) return null;
+  if (typeof data.source !== "string" || !data.source) return null;
+  if (data.client_order_id !== p.clientOrderId) return null;
+  const state = data.state;
+  if (REJECTED_STATES.has(state)) {
+    throw rejectedOrderError(state, p, data, data.deduped === true);
+  }
+  if (state === "unknown") {
+    throw new UnknownOutcomeError(
+      p.clientOrderId, "同键重放镜像状态 unknown（未决，先按键复核）", context,
+    );
+  }
+  if (!KNOWN_ORDER_STATES.has(state)) return null;
+  return receiptOf(data, p, context);
+}
+
+async function gateError(rsp: Response, code: string): Promise<GateDeniedError> {
   try {
     const body = (await rsp.json()) as Json;
-    return str(rspErrorPayload(body).message) || rsp.statusText;
+    const e = rspErrorPayload(body);
+    return new GateDeniedError(code, e.message || rsp.statusText, e.details, e.suggestion);
   } catch {
-    return rsp.statusText;
+    return new GateDeniedError(code, rsp.statusText);
   }
 }
 
 function isTimeout(err: unknown): boolean {
   return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+}
+
+/** 信封 ok=false 的错误分类：仅服务端 code="unsupported" 映射能力不支持（不猜升级）。 */
+function cmdError(
+  cmd: string, code: string, message: string,
+  details: Json | null = null, suggestion: string | null = null,
+): CommandError {
+  if (code === "unsupported") return new UnsupportedFeatureError(code, message, cmd, details, suggestion);
+  if (code === "inconsistent") return new SyncInconsistentError(code, message, cmd, details, suggestion);
+  return new CommandError(code, message, cmd, details, suggestion);
 }
 
 export class PQClient {
@@ -178,7 +288,6 @@ export class PQClient {
   readonly token?: string;
   readonly requestTimeoutMs: number;
   readonly pingTimeoutMs: number;
-  readonly mdSource?: string;
 
   private readonly _opts: PQClientOptions;
   private readonly _fetchImpl: typeof fetch;
@@ -189,14 +298,20 @@ export class PQClient {
   private readonly _stateHandlers: StateHandler[] = [];
   private readonly _pending = new Map<string, Pending>();
   private readonly _inflight = new Map<AbortController, Promise<void>>();
+  private readonly _issuedContexts = new WeakSet<RetryContext>();
 
   private _ws: WebSocket | null = null;
   private _topics: string[] = [];
+  private _subscriptionChannel?: string;
   private _filter: SubscribeFilter | null = null;
   private _lastSeq = 0;
   private _replayRemaining = 0;
   private _identity: Json | null = null;
   private _consistent = false;
+  private _syncGeneration = 0;
+  private _signing = false;
+  private _ticket: { id: string; expires: number } | null = null;
+  private _orderSnapshot: Json | null = null;
   private _silent = false;
   private _closed = false;
   private _pingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -209,15 +324,14 @@ export class PQClient {
     this.token = opts.token;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15000;
     this.pingTimeoutMs = opts.pingTimeoutMs ?? 30000;
-    const md = opts.mdSource;
-    if (md && !MD_SOURCES.has(md)) throw new PQError(`md_source 词表外（auto/local/official）: ${md}`);
-    this.mdSource = md || undefined;
     this._session = opts.session || `pq-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     this._cid = createClientOrderIdGenerator(this._session);
     this._fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
 
   get consistent(): boolean { return this._consistent; }
+  /** 最近一次签票已应用的交易快照，不含票据。失效后清空。 */
+  get orderSnapshot(): Json | null { return this._orderSnapshot; }
   /** 交易会话静默（channel_stopped → 仅心跳/保活，停下单与交易查询）。 */
   get silent(): boolean { return this._silent; }
   get lastSeq(): number { return this._lastSeq; }
@@ -231,14 +345,21 @@ export class PQClient {
 
   // ------------------------------------------------------------ 生命周期
 
-  async connect(topics: string[] = this._topics, filter?: SubscribeFilter | null): Promise<void> {
+  private _marketChannel(topics: string[], channel?: string): string | undefined {
     for (const t of topics) validatePattern(t);
+    return topics.some((t) => t === "*" || t.split(":", 1)[0].includes("."))
+      ? this._requireChannel(channel) : undefined;
+  }
+
+  async connect(topics: string[] = this._topics, filter?: SubscribeFilter | null, channel?: string): Promise<void> {
+    this._subscriptionChannel = this._marketChannel(topics, channel);
     this._topics = [...topics];
     // filter === undefined 时保留当前 filter（重连）；显式 null 清空；有值整体替换。
     if (filter !== undefined) {
       this._filter = filter === null ? null : validateFilter(filter);
     }
     this._closed = false;
+    this._setConsistent(false);
     const protocols = wsSubprotocols(this.token);
     const factory = this._opts.webSocketFactory ?? ((u: string, p?: string | string[]) => new WebSocket(u, p));
     const ws = factory(this.wsUrl, protocols);
@@ -249,18 +370,23 @@ export class PQClient {
       }, this.requestTimeoutMs);
       ws.onopen = () => { clearTimeout(timer); resolve(); };
       ws.onerror = () => { clearTimeout(timer); reject(new CommandError("unreachable", "WS 连接失败", "connect")); };
-      ws.onmessage = (ev) => this._onFrame(String(ev.data));
-      ws.onclose = () => this._onClose();
+      ws.onmessage = (ev) => { if (this._ws === ws) this._onFrame(String(ev.data)); };
+      ws.onclose = () => { if (this._ws === ws) this._onClose(); };
       if (ws.readyState === ws.OPEN) { clearTimeout(timer); resolve(); }
     });
-    const hello = buildHelloParams(this.mdSource);
+    const hello = buildHelloParams();
     this._identity = await this.wsRequest("hello", hello);
-    await this._subscribe();
+    try {
+      await this._subscribe();
+    } catch (e) {
+      if (e instanceof CommandError && e.code === "malformed") await this.close();
+      throw e;
+    }
     this._armPing();
   }
 
-  async subscribe(topics: string[], filter?: SubscribeFilter | null): Promise<void> {
-    for (const t of topics) validatePattern(t);
+  async subscribe(topics: string[], filter?: SubscribeFilter | null, channel?: string): Promise<void> {
+    this._subscriptionChannel = this._marketChannel(topics, channel);
     this._topics = [...topics];
     this._filter = filter === undefined || filter === null ? null : validateFilter(filter);
     await this._subscribe();
@@ -277,10 +403,144 @@ export class PQClient {
       const drop = new Set(target);
       this._topics = this._topics.filter((t) => !drop.has(t));
     }
+    this._subscriptionChannel = this._marketChannel(this._topics, this._subscriptionChannel);
+    this._invalidateTicket();
+  }
+
+  // ------------------------------------------------------------ A股行情 / 能力发现（S4）
+
+  /** 显式 channel 必填：缺失/空白本地拒（不发请求）；不做裸标签或默认补齐。 */
+  private _requireChannel(channel?: string): string {
+    if (typeof channel === "string" && channel.trim()) return channel.trim();
+    throw new ChannelRequiredError(CHANNEL_REQUIRED_MSG);
+  }
+
+  /** 确保 A 股行情订阅落盘（封装 md_subscribe；channel 恒必填三段 gateway id，忠实直发不预检 caps）。 */
+  async ensureMdSubscribed(
+    symbols: string[],
+    opts: { channel?: string; source?: string } = {},
+  ): Promise<Json> {
+    const params: Json = { symbols: [...symbols], channel: this._requireChannel(opts.channel) };
+    if (opts.source) {
+      if (!MD_SOURCES.has(opts.source)) throw new PQError(`source 词表外（auto/local/official）: ${opts.source}`);
+      params.source = opts.source;
+    }
+    return this._restCmd("md_subscribe", params);
+  }
+
+  /** 退订指定通道的持久行情订阅，区别于 WS 退主题。 */
+  async mdUnsubscribe(symbols: string[], opts: { channel?: string } = {}): Promise<Json> {
+    return this._restCmd("md_unsubscribe", {
+      symbols: [...symbols], channel: this._requireChannel(opts.channel),
+    });
+  }
+
+  /** 历史 K 线（显式实例 channel 恒必填三段 gateway id，忠实直发不选源不回退；零历史行服务端回 empty）。 */
+  async getBars(
+    symbol: string,
+    period = "D1",
+    opts: {
+      channel?: string; limit?: number | null; beginDate?: number | null; endDate?: number | null;
+    } = {},
+  ): Promise<Json> {
+    const { channel, limit, beginDate, endDate } = opts;
+    if (limit != null && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1)) {
+      throw new PQError(`limit 须为正整数: ${String(limit)}`);
+    }
+    for (const [k, v] of [["begin_date", beginDate], ["end_date", endDate]] as const) {
+      if (v != null && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) {
+        throw new PQError(`${k} 须为非负整数 epoch 毫秒: ${String(v)}`);
+      }
+    }
+    if (beginDate != null && endDate != null && beginDate > endDate) {
+      throw new PQError(`begin_date 不能晚于 end_date: ${beginDate} > ${endDate}`);
+    }
+    const params: Json = { symbol, period, channel: this._requireChannel(channel) };
+    if (limit != null) params.limit = limit;
+    if (beginDate != null) params.begin_date = beginDate;
+    if (endDate != null) params.end_date = endDate;
+    return this._restCmd("get_bars", params);
+  }
+
+  /** 行情快照（显式实例 channel 恒必填三段 gateway id；忠实直发 get_snapshots）。 */
+  async getSnapshots(symbols: string[], opts: { channel?: string } = {}): Promise<Json> {
+    return this._restCmd("get_snapshots", {
+      symbols: [...symbols], channel: this._requireChannel(opts.channel),
+    });
+  }
+
+  /** 明细历史（QTICK 先行 kind="tick"；channel 必填；原样透传 ticks/decoded，错误按既有口径透传）。 */
+  async getDetail(
+    symbol: string,
+    kind = "tick",
+    opts: { channel?: string; beginTs?: number | null; endTs?: number | null; limit?: number | null } = {},
+  ): Promise<Json> {
+    const { channel, beginTs, endTs, limit } = opts;
+    for (const [k, v] of [["begin_ts", beginTs], ["end_ts", endTs], ["limit", limit]] as const) {
+      if (v != null && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) {
+        throw new PQError(`${k} 须为非负整数: ${String(v)}`);
+      }
+    }
+    if (beginTs != null && endTs != null && beginTs > endTs) {
+      throw new PQError(`begin_ts 不能晚于 end_ts: ${beginTs} > ${endTs}`);
+    }
+    const params: Json = { symbol, kind, channel: this._requireChannel(channel) };
+    if (beginTs != null) params.begin_ts = beginTs;
+    if (endTs != null) params.end_ts = endTs;
+    if (limit != null) params.limit = limit;
+    return this._restCmd("get_detail", params);
+  }
+
+  /** 证券码表分页查询（wire 命令名仍为 get_security_list；securities 行为 SecurityRow 而非 canonical Instrument）。 */
+  async getInstruments(
+    opts: {
+      channel?: string; market?: string; kind?: string; q?: string;
+      limit?: number | null; offset?: number | null;
+    } = {},
+  ): Promise<SecurityListPage> {
+    const params: Json = { channel: this._requireChannel(opts.channel) };
+    for (const [k, v] of Object.entries(opts)) if (v != null && k !== "channel") params[k] = v;
+    const data = await this._restCmd("get_security_list", params);
+    for (const key of ["channel", "gateway", "data_date", "total", "offset", "limit"]) {
+      if (!(key in data)) throw new ProtocolError(`getInstruments 响应缺必填键 ${key}`, "getInstruments");
+    }
+    rowsOf(data, "securities", SECURITY_ROW_REQUIRED_KEYS, "getInstruments");
+    return data as unknown as SecurityListPage;
+  }
+
+  /** F10 基础资料（section 缺省只回目录；给了回栏目正文）。 */
+  async getF10(symbol: string, opts: { channel?: string; section?: string } = {}): Promise<Json> {
+    const params: Json = { symbol, channel: this._requireChannel(opts.channel) };
+    if (opts.section != null) params.section = opts.section;
+    return this._restCmd("get_f10", params);
+  }
+
+  /** 财务数据查询。 */
+  async getFinance(symbol: string, opts: { channel?: string } = {}): Promise<Json> {
+    return this._restCmd("get_finance", { symbol, channel: this._requireChannel(opts.channel) });
+  }
+
+  /** 除权除息查询。 */
+  async getXdxr(symbol: string, opts: { channel?: string } = {}): Promise<Json> {
+    return this._restCmd("get_xdxr", { symbol, channel: this._requireChannel(opts.channel) });
+  }
+
+  /** 能力发现（忠实直通：每次直取服务端应答，无缓存；显式 channel 须为三段 id）。 */
+  async getChannelCaps(opts: { channel?: string } = {}): Promise<Json> {
+    if (opts.channel != null && !opts.channel.trim()) throw new ChannelRequiredError(CHANNEL_REQUIRED_MSG);
+    const params: Json = {};
+    if (opts.channel != null) params.channel = opts.channel.trim();
+    return this._restCmd("get_channel_caps", params);
+  }
+
+  /** 唯一公开发现入口：GET /api/v1/discover；三档裁剪由服务端按 token 决定，合法空表原样保留，缺必填/错型抛 ProtocolError。 */
+  async discover(): Promise<DiscoverResult> {
+    return parseDiscover(await this._restGet("/api/v1/discover"));
   }
 
   async close(): Promise<void> {
     this._closed = true;
+    this._setConsistent(false);
     this._clearTimers();
     const ws = this._ws;
     this._ws = null;
@@ -295,17 +555,23 @@ export class PQClient {
       try { ctl.abort(new DOMException("客户端已关闭", "AbortError")); } catch { ctl.abort(); }
     }
     await Promise.all(inflight.map(([, done]) => done));
-    this._setConsistent(false);
   }
 
   // ------------------------------------------------------------ WS 帧泵
 
   private _subscribe(): Promise<Json> {
+    this._setConsistent(false);
     const params = buildSubscribeParams(this._topics, this._session, {
       filter: this._filter,
       lastSeq: this._lastSeq,
+      channel: this._subscriptionChannel,
     });
     return this.wsRequest("subscribe", params).then(async (rsp) => {
+      const expansion = rsp.md_expansion as Json | undefined;
+      if (expansion?.reason === "error") {
+        throw new CommandError("malformed",
+          "行情订阅失败，请核对完整 channel（md:type:label）：" + str(expansion.note), "subscribe");
+      }
       await this._handleGap((rsp.gap && typeof rsp.gap === "object" ? rsp.gap : {}) as Json);
       return rsp;
     });
@@ -321,11 +587,11 @@ export class PQClient {
       // shortcut: replay 帧数由服务端给出，不自行审计内容；计数耗尽即恢复一致。
     } else if (advice === "full_resync") {
       this._setConsistent(false);
-      await this.resync("full_resync");
+      await this._resyncInternal("full_resync");
     } else {
       console.warn("[powerquant] 未知 gap.advice，按 full_resync 保守校准:", advice);
       this._setConsistent(false);
-      await this.resync("unknown-advice");
+      await this._resyncInternal("unknown-advice");
     }
   }
 
@@ -343,7 +609,7 @@ export class PQClient {
       if (rsp.ok) p.resolve(rsp.data ?? {});
       else {
         const e = rspErrorPayload({ error: rsp.error });
-        p.reject(new CommandError(e.code, e.message, rsp.cmd));
+        p.reject(cmdError(rsp.cmd, e.code, e.message, e.details, e.suggestion));
       }
       return;
     }
@@ -357,7 +623,7 @@ export class PQClient {
         this._setConsistent(false);
       } else if (code === "channel_resumed") {
         // 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
-        void this.resync("channel_resumed").then(() => {
+        void this._resyncInternal("channel_resumed").then(() => {
           if (this._consistent) this._silent = false;
         });
       }
@@ -371,7 +637,7 @@ export class PQClient {
       } else {
         // 补发计数未满即见实时帧 → 保守转 REST 快照校准。
         this._replayRemaining = 0;
-        void this.resync("replay-short");
+        void this._resyncInternal("replay-short");
       }
     }
     for (const fn of this._eventHandlers) safeCall(fn, ev);
@@ -417,7 +683,8 @@ export class PQClient {
     if (this._closed || this._reconnectTimer) return;
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      void this.connect().catch(() => this._scheduleReconnect());
+      void this.connect(this._topics, this._filter, this._subscriptionChannel)
+        .catch(() => this._scheduleReconnect());
     }, 500);
   }
 
@@ -450,7 +717,7 @@ export class PQClient {
     throw new CommandError("trading_session_offline", msg, cmd ?? "rest");
   }
 
-  async restGet(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
+  private async _restGet(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
     this._checkSilent();
     return this._restGetRaw(path, params);
   }
@@ -465,18 +732,23 @@ export class PQClient {
     return this._requestHttp(url.toString(), { method: "GET" });
   }
 
-  async restCmd(cmd: string, params: Json): Promise<Json> {
+  private async _restCmd(cmd: string, params: Json): Promise<Json> {
     this._checkSilent(cmd);
-    const body = JSON.stringify({ v: ENVELOPE_VERSION, req_id: newReqId(), cmd, params });
+    const reqId = newReqId();
+    const body = JSON.stringify({ v: ENVELOPE_VERSION, req_id: reqId, cmd, params });
     return this._requestHttp(new URL("/api/v1/cmd", `${this.baseUrl}/`).toString(), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
-    });
+    }, { reqId, cmd });
   }
 
-  private async _requestHttp(url: string, init: RequestInit): Promise<Json> {
+  private async _requestHttp(
+    url: string, init: RequestInit, expect?: { reqId: string; cmd: string },
+  ): Promise<Json> {
     if (this._closed) throw new CommandError("unreachable", "客户端已关闭", "close");
+    const cmdName = expect?.cmd ?? init.method ?? "GET";
+    const orderPath = expect?.cmd === "place_order";
     const headers = new Headers(init.headers);
     headers.set("Accept", "application/json");
     if (this.token) headers.set("Authorization", `Bearer ${this.token}`); // REST 恒带；token 不进日志
@@ -493,23 +765,53 @@ export class PQClient {
         rsp = await this._fetchImpl(url, { ...init, headers, signal: ctl.signal });
       } catch (e) {
         if (this._closed) throw new CommandError("unreachable", "客户端已关闭", "close");
-        if (isTimeout(e)) throw new CommandError("timeout", "请求超时", init.method ?? "GET");
-        throw new CommandError("unreachable", str(e), init.method ?? "GET");
+        if (isTimeout(e)) throw new CommandError("timeout", "请求超时", cmdName);
+        throw new CommandError("unreachable", str(e), cmdName);
       }
-      if (rsp.status === 401) throw new GateDeniedError("unauthorized", await errMsg(rsp));
-      if (rsp.status === 403) throw new GateDeniedError("forbidden", await errMsg(rsp));
-      if (!rsp.ok) throw new CommandError(`http_${rsp.status}`, `HTTP ${rsp.status}`, init.method ?? "GET");
+      if (rsp.status === 401) throw await gateError(rsp, "unauthorized");
+      if (rsp.status === 403) throw await gateError(rsp, "forbidden");
+      if (!rsp.ok) throw new CommandError(`http_${rsp.status}`, `HTTP ${rsp.status}`, cmdName);
       let body: Json;
-      try { body = (await rsp.json()) as Json; } catch {
+      try {
+        body = (await rsp.json()) as Json;
+      } catch (e) {
         if (this._closed) throw new CommandError("unreachable", "客户端已关闭", "close");
-        throw new CommandError("malformed", "应答非 JSON", init.method ?? "GET");
+        if (orderPath) {
+          if (isTimeout(e)) throw new CommandError("timeout", "应答读取超时", cmdName);
+          throw new CommandError("unreachable", "应答非 JSON 或截断", cmdName);
+        }
+        throw new CommandError("malformed", "应答非 JSON 或截断", cmdName);
       }
-      if (!body || typeof body !== "object") throw new CommandError("malformed", "应答非信封", init.method ?? "GET");
-      if (!body.ok) {
-        const e = rspErrorPayload(body);
-        throw new CommandError(e.code, e.message, str(body.cmd));
+      const invalidCode = orderPath ? "unreachable" : "malformed";
+      const invalid = (reason: string): never => {
+        throw new CommandError(invalidCode, reason, cmdName);
+      };
+      if (!body || typeof body !== "object" || Array.isArray(body)) invalid("应答非信封");
+      const env = body as Json;
+      if (env.v !== ENVELOPE_VERSION) invalid("应答信封版本非 v=1");
+      if (env.type !== "rsp") invalid("应答信封 type 非 rsp");
+      if (expect) {
+        if (env.req_id !== expect.reqId) invalid("应答信封 req_id 与请求不一致");
+        if (env.cmd !== expect.cmd) invalid("应答信封 cmd 与请求不一致");
+      } else if (typeof env.req_id !== "string" || typeof env.cmd !== "string") {
+        invalid("应答信封缺 req_id/cmd");
       }
-      return body.data && typeof body.data === "object" ? (body.data as Json) : {};
+      if (typeof env.ok !== "boolean") invalid("应答信封缺少 ok");
+      if (env.ok) {
+        if (!env.data || typeof env.data !== "object" || Array.isArray(env.data)) {
+          invalid("成功应答缺少 data 对象");
+        }
+        if ("error" in env) invalid("成功应答同时携带 error");
+        return env.data as Json;
+      }
+      const err = env.error;
+      if (!err || typeof err !== "object" || Array.isArray(err)) invalid("错误信封缺少 error 对象");
+      const errObj = err as Json;
+      if (typeof errObj.code !== "string" || !errObj.code.trim()) invalid("错误信封缺少 error.code");
+      if (typeof errObj.message !== "string") invalid("错误信封缺少 error.message");
+      if ("data" in env) invalid("错误信封同时携带 data");
+      const e = rspErrorPayload(env);
+      throw cmdError(expect?.cmd ?? str(env.cmd), e.code, e.message, e.details, e.suggestion);
     } finally {
       clearTimeout(timer);
       this._inflight.delete(ctl);
@@ -517,251 +819,326 @@ export class PQClient {
     }
   }
 
-  /** 通用命令（缺省 REST；ws transport 仅四个连接命令合法）。 */
-  async request(cmd: string, params: Json = {}, opts: { transport?: "rest" | "ws" } = {}): Promise<Json> {
-    if (opts.transport === "ws") {
-      if (!WS_COMMANDS.has(cmd)) {
-        throw new CommandError("malformed", `WS 仅支持 ${[...WS_COMMANDS].join("/")}`, cmd);
-      }
-      return this.wsRequest(cmd, params);
-    }
-    return this.restCmd(cmd, params);
+  /** 具名账户同步校准（显式 account 必填）：三路快照成功才置一致，返回 ResyncResult。 */
+  async resync(account: string, reason = "manual"): Promise<ResyncResult> {
+    return this._resyncImpl(this._requireAccount(account), reason);
   }
 
-  async resync(reason: string): Promise<void> {
-    const snapshot: Json = { reason };
+  private async _resyncInternal(reason: string): Promise<ResyncResult> {
+    return this._resyncImpl(undefined, reason);
+  }
+
+  private async _resyncImpl(account: string | undefined, reason: string): Promise<ResyncResult> {
+    this._setConsistent(false);
+    const generation = this._syncGeneration;
     const failed: string[] = [];
     const errors: Record<string, string> = {};
+    const qparams = account !== undefined ? { account } : undefined;
+    const snapshot: Json = {
+      reason, ts_client: 0, partial: true, failed, errors,
+      accounts: [], positions: [], orders: [],
+    };
+    if (account !== undefined) snapshot.account = account;
     const paths = [
-      ["accounts", "/api/v1/accounts", "accounts"],
-      ["positions", "/api/v1/positions", "positions"],
-      ["orders", "/api/v1/orders", "orders"],
+      ["accounts", "/api/v1/funds", "accounts", ACCOUNT_VIEW_REQUIRED_KEYS],
+      ["positions", "/api/v1/positions", "positions", POSITION_ROW_REQUIRED_KEYS],
+      ["orders", "/api/v1/orders", "orders", ORDER_REQUIRED_KEYS],
     ] as const;
-    await Promise.all(paths.map(async ([key, path, field]) => {
+    await Promise.all(paths.map(async ([key, path, field, keys]) => {
       try {
-        const data = await this._restGetRaw(path);
-        snapshot[key] = data[field] ?? [];
+        snapshot[key] = rowsOf(await this._restGetRaw(path, qparams), field, keys, path);
       } catch (e) {
         failed.push(key); // 三路任一失败 → 不一致态（不吞失败）
         errors[key] = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+        snapshot[key] = [];
       }
     }));
     const ok = failed.length === 0;
+    snapshot.ts_client = Date.now();
     snapshot.partial = !ok;
-    snapshot.failed = failed;
-    snapshot.errors = errors;
-    for (const fn of this._resyncHandlers) safeCall(fn, snapshot);
-    this._setConsistent(ok);
+    if (generation !== this._syncGeneration || this._closed) return snapshot as unknown as ResyncResult;
+    const typed = snapshot as unknown as ResyncResult;
+    for (const fn of this._resyncHandlers) await fn(typed);
+    if (generation === this._syncGeneration && !this._closed) this._setConsistent(ok);
+    return typed;
   }
 
   private _setConsistent(value: boolean): void {
+    if (!value) this._invalidateTicket();
+    if (value === this._consistent) return;
     this._consistent = value;
     for (const fn of this._stateHandlers) safeCall(fn, value);
   }
 
   // ------------------------------------------------------------ 下单 / 查询
 
+
+  private _invalidateTicket(): void {
+    this._syncGeneration++;
+    this._ticket = null;
+    this._orderSnapshot = null;
+  }
+
+  private _checkSyncGeneration(generation: number): void {
+    if (generation !== this._syncGeneration || !this._consistent || this._silent ||
+        this._closed || (this._identity && !this._ws)) {
+      throw new InconsistentStateError("交易会话已变更，须重新校准后下单");
+    }
+  }
+
   /**
-   * 幂等下单。同键重试时 overrides 不生效（服务端去重返回原单），改价须换 clientOrderId。
-   * 交易会话未连接（账户网关非 connected）→ 服务端前置快速失败
-   * `PlaceOrderError(code="trading_session_offline")`（不占幂等键/不扣风控预留，
-   * 不进分歧对账；按提示自动登录或 account_connect 后同键重试）。
+   * 读权限连接不需要签票。REST-only 无事件流，每笔均重新核对原子快照。
+   * forceNew=true（显式重试）：有效 WS 连接下也不复用旧票，走完整签票。
+   */
+  private async _orderTicket(generation: number, forceNew = false): Promise<string> {
+    this._checkSyncGeneration(generation);
+    if (this._signing) throw new InconsistentStateError("交易快照校准中，禁止并发或回调内下单");
+    if (!forceNew && this._ws && this._ticket && this._ticket.expires > Date.now() + 5000) {
+      return this._ticket.id;
+    }
+    this._signing = true;
+    try {
+      const transport = this._ws ? "ws" : "rest";
+      const session = this._session;
+      const init = await this._restCmd("sync_init", { session, transport });
+      this._checkSyncGeneration(generation);
+      const { watermark_seq: seq, epoch } = init;
+      const rows = init.snapshot as Json | undefined;
+      if (init.session !== session || init.transport !== transport ||
+          typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 ||
+          typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0 ||
+          !rows || !["accounts", "positions", "orders", "trades"].every((k) => Array.isArray(rows[k]))) {
+        throw new InconsistentStateError("sync_init 未返回完整的当前会话快照");
+      }
+      const snapshot: Json = {
+        ...rows, reason: "sync_init", watermark_seq: seq, epoch, as_of_ms: init.as_of_ms,
+        ts_client: Date.now(), partial: false, failed: [], errors: {},
+      };
+      for (const fn of this._resyncHandlers) {
+        await fn(snapshot as unknown as ResyncResult);
+        this._checkSyncGeneration(generation);
+      }
+      // 只确认原子快照覆盖的水位，不能拿尚未处理完的 _lastSeq 签票。
+      const params: Json = { session, applied_seq: seq };
+      if (transport === "rest") params.mode = "snapshot_only";
+      const result = await this._restCmd("sync_confirm", params);
+      this._checkSyncGeneration(generation);
+      const t = result.sync_ticket as Json | undefined;
+      if (result.consistent !== true || !t || t.session !== session ||
+          t.watermark_seq !== seq || t.epoch !== epoch ||
+          typeof t.ticket_id !== "string" || isBlank(t.ticket_id) ||
+          typeof t.expires_at !== "number" || !Number.isSafeInteger(t.expires_at) ||
+          t.expires_at <= Date.now()) {
+        throw new InconsistentStateError("同步票据失效或与快照不匹配");
+      }
+      this._orderSnapshot = snapshot;
+      this._ticket = { id: t.ticket_id, expires: t.expires_at };
+      return t.ticket_id;
+    } catch (e) {
+      if (generation === this._syncGeneration) this._setConsistent(false);
+      throw e;
+    } finally {
+      this._signing = false;
+    }
+  }
+
+  /**
+   * 唯一幂等下单入口。offset 显式必填（无默认 open 本地补齐；null = wire 不发键，
+   * 股票省略由服务端按 direction 派生）；票据由 SDK 内部自动签发/续期。
+   * 交易会话未连接 → `PlaceOrderError(code="trading_session_offline")`；
+   * 分歧窗口自动按键对账，仍未知抛 `UnknownOutcomeError`（携带同一 RetryContext，
+   * 不自动补发；先按原账户+原键复核，再同上下文同键重试）。
    */
   async placeOrder(p: PlaceOrderParams): Promise<PlaceReceipt> {
+    return this._placeOrder(p);
+  }
+
+  private issueContext(p: OrderParams): RetryContext {
+    const ctx = contextOf(p);
+    this._issuedContexts.add(ctx);
+    return ctx;
+  }
+
+  private async _placeOrder(
+    p: PlaceOrderParams, existingContext?: RetryContext,
+  ): Promise<PlaceReceipt> {
     this._checkSilent("place_order");
     if (!this._consistent) {
       throw new InconsistentStateError("事件流未一致（缺口补发/重同步未完成）——状态一致前禁止下单");
     }
-    const cid = p.clientOrderId ?? this._cid();
+    if (typeof p.direction !== "string" || !p.direction.trim()) {
+      throw new PQError("placeOrder 必须提供非空 direction");
+    }
+    if (p.offset !== null && (typeof p.offset !== "string" || !p.offset.trim())) {
+      throw new PQError("offset 须为非空字符串或 null（期货显式必填；股票省略由服务端派生）");
+    }
+    if (["source", "sync_ticket", "syncTicket"].some((k) => k in (p as unknown as Json))) {
+      throw new PQError("placeOrder 不再接受 source / sync_ticket / syncTicket：来源与票据由服务端绑定/签发");
+    }
+    const cid = validateClientOrderId(p.clientOrderId === undefined ? this._cid() : p.clientOrderId);
+    const orderType = p.orderType ?? "gfd";
+    const rawPrice = p.price;
+    if (rawPrice === null || rawPrice === undefined) {
+      if (orderType !== "market") {
+        throw new PQError("非市价单须提供 price（市价单 orderType='market' 可 price=null）");
+      }
+    } else if (typeof rawPrice !== "number" || !Number.isFinite(rawPrice)) {
+      throw new PQError("price 须为有限数字或 null");
+    }
     const params: OrderParams = {
       account: p.account, inst: p.inst, direction: p.direction,
-      offset: p.offset ?? "open", orderType: p.orderType ?? "gfd",
-      price: p.price ?? null, volume: p.volume, clientOrderId: cid,
+      offset: p.offset, orderType,
+      price: rawPrice ?? null, volume: p.volume, clientOrderId: cid,
     };
+    const wire = wireParams(params);
+    const context = existingContext ?? this.issueContext(params);
+    // 签票超时尚未下单，不得进入下单结果未知的对账分支。
+    const generation = this._syncGeneration;
+    const ticket = await this._orderTicket(generation, existingContext !== undefined);
+    if (isBlank(ticket)) {
+      throw new InconsistentStateError("同步票据须为非空 ticket_id 字符串");
+    }
+    this._checkSyncGeneration(generation);
+    let data: Json;
     try {
-      return receiptOf(await this.restCmd("place_order", wireParams(params)), params);
+      data = await this._restCmd("place_order", { ...wire, sync_ticket: ticket });
     } catch (e) {
+      if (e instanceof GateDeniedError) throw e;
       const err = this._toPlaceError(e, cid);
+      if (err.code === "inconsistent" && generation === this._syncGeneration) this._setConsistent(false);
       if (this._closed) throw err;
-      if (DIVERGENT_CODES.has(err.code)) return this._reconcile(cid, params);
+      if (DIVERGENT_CODES.has(err.code)) return this._reconcile(cid, params, context);
       throw err;
     }
+    const receipt = parsePlaceResponse(data, params, context);
+    if (receipt) return receipt;
+    return this._reconcile(cid, params, context);
   }
 
-  /** 持同一 clientOrderId 重试。同键重试时 overrides 不生效（服务端去重返回原单），改价须换 clientOrderId。 */
-  async retryPlaceOrder(receipt: PlaceReceipt, overrides: Partial<PlaceOrderParams> = {}): Promise<PlaceReceipt> {
-    const cid = receipt.clientOrderId;
-    if (!cid) throw new CommandError("malformed", "重试须有 clientOrderId", "place_order");
-    const base: PlaceOrderParams = {
-      account: receipt.account, inst: receipt.inst, direction: receipt.direction,
-      offset: receipt.offset, orderType: receipt.orderType, price: receipt.price,
-      volume: receipt.volume, clientOrderId: cid,
-    };
-    return this.placeOrder({ ...base, ...overrides, clientOrderId: cid });
+  /** 持原单重试上下文同键同参重试；只接受本客户端签发的 RetryContext。 */
+  async retryPlaceOrder(context: RetryContext): Promise<PlaceReceipt> {
+    if (arguments.length > 1) {
+      throw new PQError("retryPlaceOrder 不接受覆盖参数（同键重试须原单原参）");
+    }
+    if (!isRetryContext(context) || !this._issuedContexts.has(context)) {
+      throw new PQError(
+        "retryPlaceOrder 仅接受本客户端 SDK 签发且未改写的 RetryContext（拒绝副本/重建/改键）",
+      );
+    }
+    return this._placeOrder({
+      account: context.account, inst: context.inst, direction: context.direction,
+      offset: context.offset, orderType: context.orderType, price: context.price,
+      volume: context.volume, clientOrderId: context.clientOrderId,
+    }, context);
   }
 
   private _toPlaceError(e: unknown, cid: string): PlaceOrderError {
     if (e instanceof PlaceOrderError) { e.clientOrderId = cid; return e; }
-    if (e instanceof CommandError) return new PlaceOrderError(e.code, e.message, cid);
+    if (e instanceof CommandError) {
+      return e.code === "inconsistent"
+        ? new PlaceOrderInconsistentError(e.code, e.message, cid, e.details, e.suggestion)
+        : new PlaceOrderError(e.code, e.message, cid, e.details, e.suggestion);
+    }
     return new PlaceOrderError("unknown", str(e), cid);
   }
 
-  private async _reconcile(cid: string, p: OrderParams): Promise<PlaceReceipt> {
+  private async _reconcile(
+    cid: string, p: OrderParams, context: RetryContext,
+  ): Promise<PlaceReceipt> {
     let row: Json;
     try {
       row = await this.getOrderByClientId(p.account, cid); // 用原单账户，不从 cid 拆
     } catch (e) {
       const code = e instanceof CommandError ? e.code : "unknown";
-      throw new UnknownOutcomeError(cid, code === "empty" ? "按键查询无记录（受理镜像未建）" : `按键查询失败（${code}）`);
+      throw new UnknownOutcomeError(
+        cid, code === "empty" ? "按键查询无记录（受理镜像未建）" : `按键查询失败（${code}）`, context,
+      );
     }
-    const state = str(row.state ?? "unknown");
-    if (ACCEPTED_STATES.has(state)) return receiptOf(row, p, true);
-    throw new UnknownOutcomeError(cid, `按键查询状态 ${state}`);
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new UnknownOutcomeError(cid, "按键查询应答非对象", context);
+    }
+    if (row.account !== p.account || row.client_order_id !== cid) {
+      throw new UnknownOutcomeError(
+        cid, "按键查询行身份与请求不一致（account/client_order_id 错配）", context,
+      );
+    }
+    const state = typeof row.state === "string" ? row.state : "";
+    if (REJECTED_STATES.has(state)) throw rejectedOrderError(state, p, row);
+    if (KNOWN_ORDER_STATES.has(state)) {
+      if (typeof row.order_ref !== "string" || !row.order_ref ||
+          typeof row.source !== "string" || !row.source) {
+        throw new UnknownOutcomeError(cid, "按键查询行缺 order_ref/source", context);
+      }
+      return receiptOf(row, p, context, true);
+    }
+    throw new UnknownOutcomeError(cid, `按键查询状态 ${state || "unknown"}`, context);
   }
 
   async getOrderByClientId(account: string, clientOrderId: string): Promise<Json> {
-    return this.restCmd("get_order_by_client_id", { account, client_order_id: clientOrderId });
+    return this._restCmd("get_order_by_client_id", { account: this._requireAccount(account), client_order_id: clientOrderId });
   }
 
-  async getOrder(orderId: string): Promise<Json> {
-    return this.restCmd("get_order", { order_id: orderId });
+  async getOrder(account: string, orderId: string): Promise<Order> {
+    const acct = this._requireAccount(account);
+    const oid = this._requireOrderId(orderId);
+    return requireOneRow<Order>(await this._restCmd("get_order", { account: acct, order_id: oid }), ORDER_REQUIRED_KEYS, "getOrder");
   }
 
-  async cancelOrder(orderId: string): Promise<Json> {
-    return this.restCmd("cancel_order", { order_id: orderId });
+  async cancelOrder(account: string, orderId: string): Promise<Json> {
+    return this._restCmd("cancel_order", { account: this._requireAccount(account), order_id: this._requireOrderId(orderId) });
   }
 
-  async getStrategies(): Promise<Json[]> {
-    const data = await this.restCmd("get_strategies", {});
-    return Array.isArray(data.strategies) ? (data.strategies as Json[]) : [];
+  /** 指定账户资金视图（AccountView 行，GET /api/v1/funds?account=）。 */
+  async getAccounts(account: string): Promise<AccountView[]> {
+    return this.getFunds(account);
   }
 
-  // ------------------------------------------------------------ Token 管理（admin 级）
-
-  /** 新建 token（admin；缺省 permission=readonly；id 新建执法）。 */
-  async createToken(p: TokenCreateParams): Promise<Json> {
-    const params: Json = { id: p.id };
-    if (p.name !== undefined) params.name = p.name;
-    if (p.permission !== undefined) params.permission = p.permission;
-    if (p.token !== undefined) params.token = p.token;
-    return this.restCmd("token_create", params);
+  async getFunds(account: string): Promise<AccountView[]> {
+    const acct = this._requireAccount(account);
+    return rowsOf<AccountView>(await this._restGet("/api/v1/funds", { account: acct }), "accounts", ACCOUNT_VIEW_REQUIRED_KEYS, "getFunds");
   }
 
-  /** 列出 token 行（admin；行不含 secret）。 */
-  async getTokens(): Promise<Json[]> {
-    const data = await this.restCmd("get_tokens", {});
-    return Array.isArray(data.tokens) ? (data.tokens as Json[]) : [];
+  async getPositions(account: string): Promise<PositionRow[]> {
+    const acct = this._requireAccount(account);
+    return rowsOf<PositionRow>(await this._restGet("/api/v1/positions", { account: acct }), "positions", POSITION_ROW_REQUIRED_KEYS, "getPositions");
   }
 
-  /** 更新 token 名称/权限/轮换密钥（admin；id 不可改）。 */
-  async updateToken(p: TokenUpdateParams): Promise<Json> {
-    const params: Json = { id: p.id };
-    if (p.name !== undefined) params.name = p.name;
-    if (p.permission !== undefined) params.permission = p.permission;
-    if (p.token !== undefined) params.token = p.token;
-    return this.restCmd("token_update", params);
+  async getPositionDetails(account: string): Promise<PositionDetail[]> {
+    const acct = this._requireAccount(account);
+    return rowsOf<PositionDetail>(await this._restGet("/api/v1/position_details", { account: acct }), "details", POSITION_DETAIL_REQUIRED_KEYS, "getPositionDetails");
   }
 
-  /** 取 token 明文（admin 级唯一出声面；命令 token_secret_get）。 */
-  async getTokenSecret(id: string): Promise<Json> {
-    return this.restCmd("token_secret_get", { id });
+  async getAccountInstruments(account: string, channel: string): Promise<AccountInstrument[]> {
+    const acct = this._requireAccount(account);
+    const ch = this._requireChannel(channel);
+    return rowsOf<AccountInstrument>(
+      await this._restGet("/api/v1/account_instruments", { channel: ch, account: acct }),
+      "instruments", ACCOUNT_INSTRUMENT_REQUIRED_KEYS, "getAccountInstruments",
+    );
   }
 
-  /** 撤销 token（admin；墓碑保留、id 永不复用）。 */
-  async revokeToken(id: string): Promise<Json> {
-    return this.restCmd("token_revoke", { id });
-  }
-
-  /** 物理删除 token（admin；不留墓碑、id 可复用；保留/保护行拒）。 */
-  async deleteToken(id: string): Promise<Json> {
-    return this.restCmd("token_delete", { id });
-  }
-
-  async closePosition(p: { account: string; inst: string; volume?: number }): Promise<PlaceReceipt> {
-    const positions = await this.getPositions(p.account);
-    const row = positions.find((r) => r.inst === p.inst && Number(r.volume) > 0);
-    if (!row || !row.direction) throw new CommandError("empty", `无 ${p.inst} 持仓`, "close_position");
-    return this.placeOrder({
-      account: p.account, inst: p.inst,
-      direction: row.direction === "buy" ? "sell" : "buy",
-      offset: "close", orderType: "market", price: null,
-      volume: p.volume ?? Number(row.volume),
-    });
-  }
-
-  async getAccounts(): Promise<Json[]> {
-    return listOf(await this.restGet("/api/v1/accounts"), "accounts");
-  }
-
-  async getPositions(account?: string): Promise<Json[]> {
-    return listOf(await this.restGet("/api/v1/positions", account ? { account } : undefined), "positions");
-  }
-
-  async getPositionDetails(account?: string): Promise<Json[]> {
-    // 服务端键位为 details（与 positions 不同）。
-    return listOf(await this.restGet("/api/v1/position_details", account ? { account } : undefined), "details");
-  }
-
-  async getAccountInstruments(channel = "ctp", account?: string): Promise<Json> {
-    return this.restGet("/api/v1/account_instruments", account ? { channel, account } : { channel });
-  }
-
-  async getOrders(account?: string, status?: string, source?: string): Promise<Json[]> {
-    const params: Record<string, string> = {};
-    if (account) params.account = account;
+  async getOrders(account: string, status?: string, source?: string): Promise<Order[]> {
+    const acct = this._requireAccount(account);
+    const params: Record<string, string> = { account: acct };
     if (status) params.status = status;
     if (source) params.source = source;
-    return listOf(await this.restGet("/api/v1/orders", params), "orders");
+    return rowsOf<Order>(await this._restGet("/api/v1/orders", params), "orders", ORDER_REQUIRED_KEYS, "getOrders");
   }
 
-  async getTrades(account?: string): Promise<Json[]> {
-    return listOf(await this.restGet("/api/v1/trades", account ? { account } : undefined), "trades");
+  async getTrades(account: string): Promise<Trade[]> {
+    const acct = this._requireAccount(account);
+    return rowsOf<Trade>(await this._restGet("/api/v1/trades", { account: acct }), "trades", TRADE_REQUIRED_KEYS, "getTrades");
   }
 
-  async quote(symbols: string): Promise<Json> {
-    return this.restGet("/api/v1/quote", { symbols });
+  private _requireAccount(account: string): string {
+    if (typeof account === "string" && account.trim()) return account.trim();
+    throw new PQError(`account 必填且须为非空字符串（显式账户 label），收到 ${String(account)}`);
   }
 
-  /**
-   * 历史 K 线范围查询（REST GET /api/v1/kline）。
-   * - limit 缺省 100；传 null 或显式 undefined 省略该键（不截断）。
-   * - beginDate / endDate：epoch ms（非负整数，半开 [begin, end)），映射 wire begin_date/end_date；
-   *   给值才进参数，beginDate > endDate 本地拒。
-   * - source 词表 auto/local/official；词表外本地拒。
-   * - 空结果返回 ok 空页（bars: []，actual_begin_ts/actual_end_ts 为 null），不抛 empty。
-   */
-  async kline(
-    symbol: string,
-    period = "M1",
-    limit?: number | null,
-    source?: string,
-    beginDate?: number | null,
-    endDate?: number | null,
-  ): Promise<Json> {
-    // 缺省（未传第 3 参）= 100；显式 undefined/null = 省略 limit 键（不截断）。
-    const lim = arguments.length < 3 ? 100 : limit;
-    if (lim != null && (typeof lim !== "number" || !Number.isInteger(lim) || lim < 1)) {
-      throw new PQError(`limit 须为正整数: ${String(lim)}`);
-    }
-    if (beginDate != null && (typeof beginDate !== "number" || !Number.isInteger(beginDate) || beginDate < 0)) {
-      throw new PQError(`begin_date 须为非负整数 epoch 毫秒: ${String(beginDate)}`);
-    }
-    if (endDate != null && (typeof endDate !== "number" || !Number.isInteger(endDate) || endDate < 0)) {
-      throw new PQError(`end_date 须为非负整数 epoch 毫秒: ${String(endDate)}`);
-    }
-    if (beginDate != null && endDate != null && beginDate > endDate) {
-      throw new PQError(`begin_date 不能晚于 end_date: ${beginDate} > ${endDate}`);
-    }
-    if (source && !MD_SOURCES.has(source)) throw new PQError(`source 词表外（auto/local/official）: ${source}`);
-    const params: Record<string, string | number> = { symbol, period };
-    if (lim != null) params.limit = lim;
-    if (source) params.source = source;
-    if (beginDate != null) params.begin_date = beginDate;
-    if (endDate != null) params.end_date = endDate;
-    return this.restGet("/api/v1/kline", params);
+  private _requireOrderId(orderId: string): string {
+    if (typeof orderId === "string" && orderId.trim()) return orderId.trim();
+    throw new PQError(`order_id 必填且须为非空字符串，收到 ${String(orderId)}`);
   }
+
 }
 
-function listOf(data: Json, key: string): Json[] {
-  return Array.isArray(data[key]) ? (data[key] as Json[]) : [];
-}

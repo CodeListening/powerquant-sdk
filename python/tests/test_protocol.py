@@ -6,7 +6,8 @@ import json
 
 import pytest
 
-from powerquant import (
+from powerquant.errors import rsp_error_payload
+from powerquant.protocol import (
     ENVELOPE_VERSION,
     ERROR_CODES,
     PERIODS,
@@ -167,6 +168,7 @@ def test_error_code_vocab_is_additive_mirror() -> None:
         "trading_session_offline",
         "unauthorized",
         "forbidden",
+        "unsupported",
     )
     for token in base:
         assert token in ERROR_CODES
@@ -213,16 +215,11 @@ def test_parse_frame_malformed_fields_logged_and_rejected(caplog) -> None:
     assert isinstance(good, Event) and good.seq == 2
 
 
-def test_build_hello_params_only_md_source_and_manifest() -> None:
+def test_build_hello_params_only_manifest() -> None:
     assert build_hello_params() == {}
-    assert build_hello_params(md_source="official") == {"md_source": "official"}
-    assert build_hello_params(md_source="") == {}
     manifest = {"id": "demo-plugin", "version": "1.0.0"}
     assert build_hello_params(manifest=manifest) == {"manifest": manifest}
-    assert build_hello_params(md_source="auto", manifest=manifest) == {
-        "md_source": "auto",
-        "manifest": manifest,
-    }
+    assert build_hello_params(manifest=None) == {}
 
 
 def test_build_subscribe_params_filter_and_last_seq() -> None:
@@ -268,6 +265,22 @@ def test_validate_filter_fail_closed() -> None:
     ):
         with pytest.raises(ValueError):
             validate_filter(bad)
+
+
+def test_rsp_error_payload_normalizes_fields() -> None:
+    assert rsp_error_payload({"error": {
+        "code": "unsupported", "message": "m",
+        "details": {"op": "get_detail"}, "suggestion": "换通道",
+    }}) == {
+        "code": "unsupported", "message": "m",
+        "details": {"op": "get_detail"}, "suggestion": "换通道",
+    }
+    assert rsp_error_payload({"error": {"code": 1, "details": [], "suggestion": 2}}) == {
+        "code": "unknown", "message": "", "details": None, "suggestion": None,
+    }
+    assert rsp_error_payload({}) == {
+        "code": "unknown", "message": "", "details": None, "suggestion": None,
+    }
 
 
 def test_ws_subprotocols_base64url_no_padding() -> None:

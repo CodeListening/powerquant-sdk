@@ -1,16 +1,22 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "place_order.params.json",
-  "title": "place_order 参数（幂等 + 可信归因）",
+  "title": "place_order 参数（M3-09 幂等 + M3-04R 可信归因）",
   "type": "object",
-  "required": ["inst", "direction", "offset", "order_type", "price", "volume", "account"],
+  "required": ["inst", "direction", "order_type", "price", "volume", "account", "sync_ticket"],
   "additionalProperties": false,
   "properties": {
     "account": { "type": "string", "minLength": 1, "description": "账户 label（必填；交易通道实例面 = 账户）" },
     "inst": { "type": "string", "description": "canonical 合约符号（如 au2612.SHFE）" },
     "direction": { "enum": ["buy", "sell"] },
-    "offset": { "enum": ["open", "close", "close_today", "close_yesterday"] },
-    "order_type": { "enum": ["gfd", "fak", "fok", "market"] },
+    "offset": {
+      "enum": ["open", "close", "close_today", "close_yesterday"],
+      "description": "期货类账户（ctp/paper 等）必填；股票类账户（t2sdk）可省略——网关翻译层按 direction 派生（buy→open、sell→close）并过滤显式值（不报错、不透传）。期货类账户缺失 → malformed（details 带 expected_fields:[\"offset\"]）"
+    },
+    "order_type": {
+      "enum": ["gfd", "fak", "fok", "market"],
+      "description": "词表统一；账户通道不支持的类型由网关前置拒 → unsupported，details 带 supported_order_types（t2sdk 股票现货仅 gfd；ctp/paper 四类型全支持）"
+    },
     "price": { "type": "number", "description": "委托价；market 单传 0 = 参考最新价" },
     "volume": { "type": "integer", "minimum": 1, "description": "委托手数（正整数）" },
     "client_order_id": {
@@ -18,11 +24,12 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[^\\s]+$",
-      "description": "客户端幂等键：按（账户+键）去重——断线重放同键只产生一笔柜台单；跨策略撞键拒；建议 <session>/<日期>/<序号> 形态"
+      "description": "客户端幂等键（M3-09，可选；省略 = 不启用幂等，每次直接发柜台——建议携带以保证断线重放安全）：按（账户+键）去重——同键重放只产生一笔柜台单；跨策略撞键拒；建议 <session>/<日期>/<序号> 形态"
     },
-    "source": {
+    "sync_ticket": {
       "type": "string",
-      "description": "已废弃自报：服务端绑定为准；显式传值一期兼容告警改绑，后续版本拒收"
+      "minLength": 1,
+      "description": "必填：sync_confirm 签发票据的 ticket_id 字符串（仅收非空字符串；W-8 起 {ticket_id} 对象/数字/null/空白一律按缺票 ticket_missing 拒，无兼容别名）。无票/未知/过期/epoch 变/WS 断线/水位缺口 → inconsistent（details 带 account/op/reason/client_order_id/query_cmd，不占幂等键、不扣风控预留、不发柜台）。cancel_order 撤单豁免本门（降风险操作）。"
     }
   }
 }

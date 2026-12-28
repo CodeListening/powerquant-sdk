@@ -11,18 +11,19 @@
     "req_id": { "type": "string" },
     "cmd": { "type": "string" },
     "ok": { "type": "boolean", "description": "成功形状 = ok+data（error 置 None）；失败 = ok=false+error（data 置 None）；互斥由构造器保证" },
-    "data": { "type": "object" },
+    "data": { "type": "object", "description": "仅成功信封（ok=true）携带且值须为 object；失败信封（ok=false）不得携带 data 键（含 data:null——null 非 object，亦违互斥约定；双端 SDK 拒绝失败信封携带 data 键；服务端 Rsp 构造器不输出 data，Rsp::from_json 经 Option 反序列化会把 data:null 视为缺省，仅拒绝非 null data）" },
     "error": {
       "type": "object",
       "required": ["code", "message"],
       "properties": {
         "code": {
           "type": "string",
-          "enum": ["unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist", "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid", "unauthorized", "forbidden"],
+          "enum": ["unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist", "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid", "trading_session_offline", "unauthorized", "forbidden", "unsupported", "inconsistent"],
           "description": "错误码词表（additive-only；上游新增码在旧消费方落 unknown 兜底）"
         },
-        "message": { "type": "string", "description": "错误文案。契约 v2.0：以 [ws_command_removed] 起头且 code=malformed = WS 连接上收到非会话命令（命令未分派，请改走 POST /api/v1/cmd）" },
-        "suggestion": { "type": "string", "description": "可执行处置建议（无则不带该键，additive 纪律）" }
+        "message": { "type": "string", "description": "错误文案。契约 v2.0：以 [ws_command_removed] 起头且 code=malformed = WS 连接上收到非会话命令（命令未分派，请改走 POST /api/v1/cmd）；S4：code=unsupported 时点名通道与能力（股票查询/get_bars 以 [unsupported] 起头）" },
+        "suggestion": { "type": "string", "description": "可执行处置建议（无则不带该键，additive 纪律）" },
+        "details": { "type": "object", "description": "按码位异形的自由形状详情（additive；无则不带该键；各码键集合见 docs/strategy-api/README.md 错误码表；§6：empty/unsupported 必带 channel/op/关键参数，empty 带 reason，unsupported 带 supported_ops/doc_ref）" }
       }
     }
   }

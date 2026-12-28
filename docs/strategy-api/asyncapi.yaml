@@ -3,7 +3,8 @@ info:
   title: PowerQuant Strategy API — WS 面
   version: "2.0.0"
   description: |
-    Strategy API v2.0 WebSocket 面（WS 命令面整体移除、REST-first）。连接 `ws://<host>/ws`（远程须 WSS，见
+    Strategy API v2.0 WebSocket 面（2026-12-20 SDK 0.2.0 决策包 §7 终审：WS 命令面
+    整体移除、REST-first）。连接 `ws://<host>/ws`（远程须 WSS，见
     docs/strategy-api/README.md 远程边界）。双向帧一律信封 v1 JSON（信封形状与
     错误码词表较 v1 零改动，`v` 恒 1）。
     **WS 鉴权**：握手子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`；
@@ -14,7 +15,8 @@ info:
     md_* / account_* / token_* / plugin_* / settings_* …）一律走 REST
     `POST /api/v1/cmd`（openapi.yaml，命令正本）。WS 上收到四命令之外的 cmd →
     `ws_command_removed` 拒绝信封（malformed，命令不分派）。
-    语义正本：docs/strategy-api/README.md；人类可读稿：docs/contract.md。
+    语义正本：docs/strategy-api/README.md；人类可读稿：docs/交易契约.md；
+    通道分工：docs/接口通道分工.md。
 servers:
   - url: ws://127.0.0.1:9600/ws
     protocol: ws
@@ -58,8 +60,6 @@ channels:
             examples:
               - { v: 1, type: event, topic: "fut.tick:rb2705.SHFE", ts: 1765500000121, seq: 121, data: {} }
               - { v: 1, type: event, topic: "order:rb2705.SHFE", ts: 1765500000200, seq: 122, replay: true, data: {} }
-              # 控制面会话可用信号（push_direct：seq=0/replay=true，不入补发窗；详见 README.md）
-              - { v: 1, type: event, topic: "hq.channel:ctp", ts: 1765500000201, seq: 0, replay: true, data: { code: channel_stopped, channel: ctp, status: disconnected, error: null } }
     publish:
       summary: 客户端 → 服务端（Req 信封，只许会话四命令；应答经同连接 Rsp 帧 req_id 关联）
       description: |
@@ -73,19 +73,14 @@ channels:
           - name: hello
             description: |
               会话参数（连接级；同连接重复声明以最后一次为准）。**hello 不声明身份**：
-              身份由 WS 握手凭证承载（token id）。参数仅 md_source 与插件 manifest；
-              应答 = 服务端确认选源/插件会话，不回显身份字段。params 带 manifest 时为
-              插件接入路径。
-              md_source（additive）：行情来源偏好
-              auto/local/official；缺省/空串 = 未声明（落设置默认
-              market_data.md_source_default），显式 auto = 不过滤的合并流，
-              压过设置默认。优先级 = 显式 subscribe{channel} > 本键
-              （auto/local/official 都算显式）> 设置默认 > auto 合并流。
-              local 偏好下合并流 forming 候选为服务器帧/种子合并态时，本地
-              forming 另行定向补投（extra.src=local，与合并流候选各自节流）。
+              身份由 WS 握手凭证承载（token id）。参数仅可选 `manifest`（插件接入路径）；
+              应答 = `{connected_ms}`，不回显身份字段。`hello.md_source` 行情选源已退役
+              （未知键 fail-closed → malformed）；行情路由唯一口径 = subscribe 的三段
+              `channel`（`md:<type>:<label>`，裸 label/两段/旧别名一律 malformed 通道
+              不存在）。设置键 `market_data.md_source_default` 一并退役。
             payload: { $ref: "schema/hello.params.json" }
             examples:
-              - { md_source: official }
+              - {}
               - { manifest: { id: tick-recorder } }
           - name: subscribe
             description: |
@@ -93,24 +88,43 @@ channels:
               last_seq 走断线重连续传：缺口在补发窗口（固定 4096 帧）内
               `gap.advice="replay"` 按原 seq 补发 replay=true 帧；超窗
               `gap.advice="full_resync"`——用 REST 快照校准，一致前禁止下单。
-              未知 session 按新会话处理（基线 0）并出声。channel additive
-              显式给出时压过 hello.md_source。
+              未知 session 按新会话处理（基线 0）并出声。
+              **双侧同步（sync ticket）**：`subscribe{session}` 在 hub 建留存态后，
+              客户端按 REST 快照（`get_orders`/`get_positions`/`get_trades`/`get_accounts`
+              带 `session` 时应答 `meta{watermark_seq,session_epoch,as_of_ms}`）校准，
+              将事件连续应用至 `applied_seq >= watermark_seq`，再经 REST
+              `POST /api/v1/cmd` 发 `sync_confirm{session, applied_seq}`（省略
+              `mode`，与 REST-only `mode:"snapshot_only"` 区分）签票/周期续期；
+              `place_order` 必填所得 `sync_ticket`（`ticket_id` 字符串，W-8 起拒对象票）
+              且拒绝任意 `source` 自报字段（W-9 起含 null/空串/等于本人/冒名/非字符串一律 malformed，
+              票据门之前零副作用，无改绑与 source_self_report 告警），
+              `cancel_order`（`{account, order_id}` 必填且校验归属）撤单豁免；WS 断线或 full_resync 旧票作废。
+              channel（12-13 通道化；路由强制显式，W-4 三段唯一）：
+              topics 含行情 topic（tick/bar/市场通配或全量 *）时 channel 必填，
+              无默认路由，缺/空 → malformed（details 带 channel/op/candidates）
+              整单拒收；纯交易 topic（order/trade/position/account）可省略。
+              channel 只认三段 gateway id `md:<type>:<label>`（如 md:ctp:default）；
+              裸 label / 两段 / 旧别名（official、ctp-default 等）一律 malformed
+              「通道不存在」，无隐式兜底（hello.md_source 已退役）。
+              md_subscribe 命令的 channel 恒必填；策略自动扩张沿显式 channel，
+              未入 md_channels 的已注册网关走 canonical 兜底。
               filter additive：`filter{account?,asset?,kind?}` 为 pre-seq 会话级
               配置（与 channel_filter 同层同语义：字段内 OR、字段间 AND；省略字段
               = 不约束，空数组 malformed；未知键 fail-closed）。filter 变更须重订阅
               （新 subscribe 携带新 filter），切换时清补发窗并触发 full_resync，
               客户端以 REST 快照校准。
               bar 帧在 `extra.src` additive 带来源标记（local/seed/server）。
-              additive：历史回源 bar 在 `extra` 可带 `server_id`（写入
-              该 bar 的行情服务实例主键）与 `upstream_src`（上游来源原始值），
-              未知不带键；与 `extra.src` 不相撞、不覆盖。
+              M6-10D2D additive：hq 历史回源 bar 在 `extra` 可带 `server_id`（写入
+              行情服实例主键）与 `upstream_src`（hq 存储 `src` 原值 1=ctp-linux
+              自聚合 / 2=外部补源），未知不带键；与 `extra.src` 不相撞、不覆盖。
             payload: { $ref: "schema/subscribe.params.json" }
             examples:
               - topics: ["fut.tick:rb2705.SHFE", "order:*", "trade:*"]
+                channel: "md:ctp:default"
                 session: "ma-cross/i-01"
                 last_seq: 120
               - topics: ["order:*", "trade:*"]
-                filter: { account: ["acct1"], kind: ["order", "trade"] }
+                filter: { account: ["set1"], kind: ["order", "trade"] }
           - name: unsubscribe
             description: |
               从当前订阅集移除 `topics` 所列 topic（整体替换语义的补集操作）；
@@ -141,15 +155,18 @@ channels:
           type: object
   "order:{symbol}":
     subscribe:
-      summary: 订单回报（订单行全量快照；source 服务端绑定归因；含 client_order_id 回显）
+      summary: 订单回报（订单行全量快照；source 服务端绑定归因；含 client_order_id 回显；additive sub_account 子账户归属）
       message:
         payload: { $ref: "schema/order.json" }
   "trade:{symbol}":
     subscribe:
-      summary: 成交回报
+      summary: 成交回报（additive `sub_account`：子账户归属，Some 时出键，None/母级单不出键；词表 [A-Za-z0-9][A-Za-z0-9_-]{0,31}）
       message:
         payload:
           type: object
+          description: |
+            成交行（model Trade serde）additive `sub_account`（SUBACCT）：服务端
+            按凭证派生、网关透传回流；网关归属透传律见 docs/交易契约.md §3。
   "position:{account}":
     subscribe:
       summary: 持仓更新（柜台快照 broker / 成交派生 netting；交易/账户类单段 head 无 asset 前缀）
@@ -157,11 +174,13 @@ channels:
         payload:
           type: object
           description: |
-            持仓快照载荷：{account, positions, as_of?, source, stale}。
-            as_of = 本机收到柜台快照的 epoch 毫秒（未知不带键）；
+            持仓快照载荷：{account, positions, as_of?, source?, stale}（规格 §3.2 三层）。
+            as_of = 本机收到柜台快照的 epoch 毫秒（>0 才写，未知不带键）；
             source = broker | computed（多账户持仓查询应答顶层可出 mixed）；
             stale = 该账户网关状态非 connected（事件帧恒 false，查询应答现算）；
-            PositionRow 行内不带元数据键（position_model: broker | netting）。
+            PositionRow 行内不带元数据键，行级 additive 为 sellable_qty / cost_price /
+            locked_qty / lock_reason（均缺席=未知、显式 0=已知零，无上游来源恒 None 不出键）；
+            Position 无 source（position_model: broker | netting）。
   "account:{account}":
     subscribe:
       summary: 账户资金更新（静态权益 + 派生盈亏/占用/可用）
@@ -169,9 +188,11 @@ channels:
         payload:
           type: object
           description: |
-            账户载荷两种：柜台查询帧为 Account（形状不变）；成交派生帧与
-            get_accounts / /api/v1/funds 行为 AccountView，额外带 as_of?/source
-            （broker | computed；无 stale 键）；position_model：柜台账户快照读数
-            broker / 成交派生 netting。
+            账户载荷两种（规格 §3.2 三层）：柜台查询帧为 model::Account（stale 仅模型行
+            有值，additive as_of?/source? 缺席=未知）；成交派生帧与 get_accounts /
+            /api/v1/funds 行为 AccountView（无 stale 键，额外带 as_of?/source?：
+            broker | computed | mixed）；session_epoch 仅 sync_init 与带 session 的
+            get_accounts 在应答出口注入 AccountView，模型 Account 与 Hub 事件保持缺席；
+            position_model：柜台账户快照读数 broker / 成交派生 netting。
 
 defaultContentType: application/json

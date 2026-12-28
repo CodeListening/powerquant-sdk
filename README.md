@@ -35,17 +35,18 @@ flowchart LR
 | 事项 | SDK 行为 |
 |---|---|
 | 身份 / 鉴权 | 身份 = token id（订单 `source = strategy:<token-id>`）；REST 恒带 `Authorization: Bearer`；WS 握手子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（URL 永不拼 token） |
-| 会话 | 重连自动 `hello`（只带行情选源偏好，不声明身份）；`session` 缺省自动生成、连接实例内稳定 |
+| 会话 | 重连自动 `hello`（空参数，不声明身份；选源字段 `md_source` 已退役）；`session` 缺省自动生成、连接实例内稳定 |
 | 订阅续传 | 自动 `subscribe(topics, session, last_seq[, filter])`；seq 基线跨重连续传 |
 | 订阅过滤 | `subscribe(filter=...)`：`{account?, asset?, kind?}` 字段内 OR、字段间 AND；pre-seq（被滤帧不耗 seq）；切换 filter 须重订阅并触发重同步 |
 | 缺口补发（replay） | 断线重连后按原 seq 补发；补发期间进入**不一致态**（`consistent == false`），吞完补发帧才恢复 |
 | 重同步（full_resync） | 缺口超窗 → REST 快照（accounts/positions/orders）→ `on_resync` 校准 → 三路全成才恢复 |
 | 一致性守卫 | 不一致态调用 `place_order` 直接拒（`InconsistentStateError`）——**状态一致前禁止下单** |
+| 票据单形状（W-8） | SDK 内部自动签票，`place_order` 的 `sync_ticket` 只发 `ticket_id` 字符串；服务端与 mock 拒收 `{ticket_id}` 对象票（签发/续期应答仍回票据对象） |
 | 幂等下单 | `client_order_id` 自动生成（含跨重启防撞随机因子）；同键重试只产生一笔柜台单（`deduped=true` 出声）；服务端幂等注册表镜像持久化 `idem_state.json`，重启自动恢复，文件损坏/版本未知时 fail-closed（拒带幂等键下单并出声） |
 | 分歧窗口 | 应答超时/回执通道关闭 → 自动按键查询对账；确认受理返回 `reconciled=True`；仍未知抛 `UnknownOutcome`——**绝不自动补发第二笔** |
 | 风控语义 | 拒单抛 `PlaceOrderError(code="risk_rejected")`，message 保留 `[gate] 原因` 形态；每张订单必经服务端风控，无旁路 |
 | 心跳 | 服务端心跳帧自动忽略；入站帧静默超时判死重连（缺省 30s，可关） |
-| 行情选源 | 策略类属性 `md_source`（`auto` / `local` / `official`）；历史查询 `source` 透传；bar 的 `extra.src` 原样透传供核验 |
+| 行情路由 / 历史源 | 策略类属性 `channel`（三段 gateway id，如 `md:ctp:default`；行情订阅必填，缺失本地拒）；历史查询 `source` 透传；bar 的 `extra.src` 原样透传供核验 |
 
 ## 安装
 
@@ -71,11 +72,15 @@ npm run build                      # 产出 dist/
 - **交易/账户 topic 去 asset 前缀**：`order:<symbol>` / `trade:<symbol>` / `position:<account>` / `account:<account>`
   （通配 `order:*` / `trade:*` / `position:*` / `account:*`）；旧形 `{asset}.order:...` 等一律拒收，
   `fut.*` 通配不再罩住交易事件。
-- **Token 管理**：新增 `delete_token` / `deleteToken`（命令 `token_delete`，admin 级；物理删除、不留墓碑、id 可复用），
+- **Token 管理**：新增 `delete_token` / `deleteToken`（命令 `token_delete`，admin 级；物理删除、不留墓碑；仅未用于下单的 id 可复用，已用于下单的 id 持久占用不可复用），
   与 `revoke_token` / `revokeToken`（撤销并留墓碑）区分。
 - 完整迁移说明见 [`CHANGELOG.md`](CHANGELOG.md) 与 [`docs/versioning.md`](docs/versioning.md)。
 
 ## 5 分钟跑通
+
+> **W-7**：删公开 `request`/`rest_get`/`rest_cmd`、token 六方法与 `get_strategies`；低层同步签票内部化；Python `start` 改名 `connect`；账户域查询/撤单/按号查必填显式 `account`（`cancel_order(account, order_id)`）；`discover()` 固定 `GET /api/v1/discover`（缺必填抛 `ProtocolError`）；`get_security_list` → `get_instruments`。
+>
+> 公开面为平铺方法（`connect()` / `discover()` / `get_bars()` / `ensure_md_subscribed()` / `subscribe()` / `place_order()` / `cancel_order()` 等）；桌面规格 §9 示例中的 `pq.market` / `pq.trading` 嵌套门面**非当前承诺**（未实现）。
 
 ### Python
 
@@ -85,6 +90,7 @@ from powerquant import Strategy
 
 
 class MaCross(Strategy):
+    channel = "md:ctp:default"          # 行情订阅须显式三段 gateway id
     session = "ma-cross/i-01"           # 会话/续传基线（缺省自动生成；非身份）
     topics = ["fut.tick:rb2705.SHFE", "order:*", "trade:*",
               "position:*", "account:*"]
@@ -95,7 +101,7 @@ class MaCross(Strategy):
         # 事件回调不会因不一致态暂停；下单由 SDK 一致性守卫拦截
         if not self.consistent:
             return
-        receipt = await self.place_order(
+        receipt = await self.client.place_order(
             account="你的账户名", inst="rb2705.SHFE",
             direction="buy", offset="open", order_type="gfd",
             price=tick["last"] - 5, volume=1,
@@ -129,7 +135,8 @@ const client = new PQClient({
 });
 await client.connect(["order:*"]);
 const receipt = await client.placeOrder({
-  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", price: 3000, volume: 1,
+  account: "你的账户名", inst: "au2612.SHFE", direction: "buy", offset: "open",
+  price: 3000, volume: 1,
 });
 console.log(receipt.orderRef, receipt.clientOrderId, receipt.source); // 受理 ≠ 成交
 await client.close();
@@ -141,9 +148,7 @@ await client.close();
 
 > **PowerQuant 桌面端是 SDK 接入的服务端：闭源、免费提供。** 它负责连接期货公司柜台与行情源，并在本机开放 REST + WebSocket API（鉴权恒开）。
 >
-> **[下载 PowerQuant 桌面端](<DESKTOP_DOWNLOAD_URL>)**
->
-> （链接为占位符，发布前回填官网下载页地址。）
+> **[下载 PowerQuant 桌面端](https://www.powerquant.top/download)**
 
 ## 文档索引
 
@@ -169,4 +174,5 @@ await client.close();
 ## 贡献与许可
 
 - 以 MIT 许可开源，见 [`LICENSE`](LICENSE)；版本历史见 [`CHANGELOG.md`](CHANGELOG.md)。
-- 欢迎 issue 与 PR；契约（命令 / topic / 字段）改动须服务端、两套 SDK、契约文档同波同步，详见 [`docs/versioning.md`](docs/versioning.md)。
+- 欢迎 issue 与 PR；参与前请读 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)，安全报告见 [`SECURITY.md`](SECURITY.md)，支持渠道见 [`SUPPORT.md`](SUPPORT.md)。
+- 契约（命令 / topic / 字段）改动须服务端、两套 SDK、契约文档同波同步，详见 [`docs/versioning.md`](docs/versioning.md)。

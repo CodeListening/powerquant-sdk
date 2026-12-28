@@ -29,7 +29,7 @@
 
 1. 确认传给 SDK 的是 API 服务页创建的凭证明文（不是 id，也不是名字）；
 2. 在服务页确认该 token 未被撤销（撤销立即失效；已建立的 WS 连接保持到断开）；
-3. 撤销重建或换发密钥用 admin 级 token 调 `update_token`（或服务页撤销后重建）；`get_token_secret`（SDK 方法；线缆命令 `token_secret_get`）是唯一明文出声面，用于读取核验；
+3. 撤销重建或换发密钥在桌面「API 服务」页操作（需 admin 权限）；W-7 起 SDK 不再封装 `update_token`/`get_token_secret` 等 token 管理方法；
 4. SDK 从不把 token 拼进 URL（REST 走 `Authorization: Bearer`，WS 走握手子协议）——如果你在别处手写了带 `?token=` 的 URL，那是已删除的旧通道，必然 401。
 
 ## 403 `forbidden`（权限不足）
@@ -75,8 +75,8 @@
 
 **处置**（SDK 不自动补发，决策权在你）：
 
-1. 先 `client.get_order_by_client_id(account, cid)` 人工复核；
-2. 确认要重试时，**持同一个 `client_order_id`** 重试（`strategy.retry(receipt)` / `retry_place_order`）——同键重试不会产生第二笔柜台单（`deduped=true` 出声）；
+1. 先 `client.get_order_by_client_id(exc.context.account, exc.client_order_id)` 人工复核（原账户+原键）；
+2. 确认要重试时，用同一上下文 `client.retry_place_order(exc.context)` 同键同参重试——`retryPlaceOrder` / `retry_place_order` 只接受 `RetryContext`，同键重试不会产生第二笔柜台单（`deduped=true` 出声），覆盖参数改单或换键都被本地拒；
 3. **永远不要换新键补发**。
 
 ## 断线恢复（replay / full_resync）
@@ -115,14 +115,14 @@
 
 1. 合约 code 用规范形态（品种月份在前，如 `rb2705.SHFE` / `au2612.SHFE`）；
 2. 把 topics 临时改成 `["fut.tick:*"]` 看是否有任意合约推送——有则是 code 写错，没有则是源未连；
-3. 若声明了 `md_source`：`official` 依赖远程行情服务已连接、`local` 依赖本地行情通道已连接——换 `"auto"` 或去掉声明再试；
+3. 检查订阅参数 `channel` 是否为本机已连接通道的三段 gateway id（如 `md:ctp:default`，从 `discover()` 的 `channels[].id` 取）；裸 label / 两段 / 旧别名（`official`、`ctp-default`）会被服务端拒为 `malformed`「通道不存在」；`md_source` 已退役，不要再在 `hello` 里声明；
 4. 桌面端行情连接状态在桌面端界面确认（SDK 侧不管理行情通道连接）。
 
-K 线：订阅 `fut.bar:<合约>:<周期>` + `on_bar`，或 `client.kline(...)` 拉历史（远程只出 M1，高周期本地合成，见 [`topics.md`](topics.md#5-bar-与周期词表14-档)）。
+K 线：订阅 `fut.bar:<合约>:<周期>` + `on_bar`，或 `client.get_bars(..., channel="md:...")` 拉历史（显式三段实例；零历史行回 `empty`，见 [`topics.md`](topics.md#5-bar-与周期词表14-档)）。
 
 ## `empty`（查询为空，非故障）
 
-`get_order_by_client_id` 查无此键、`close_position` 无持仓等返回 `code="empty"`——这是 fail-closed 的正确语义，不是错误；按业务分支处理即可。
+`get_order_by_client_id` 查无此键、`get_order` 无此单等返回 `code="empty"`——这是 fail-closed 的正确语义，不是错误；按业务分支处理即可。
 
 ## `write_mode` / `whitelist`
 

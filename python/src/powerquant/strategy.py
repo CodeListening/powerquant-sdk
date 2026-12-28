@@ -7,19 +7,20 @@
         filter = {"account": ["你的账户名"]}  # 可选：pre-seq 订阅过滤
 
         async def on_start(self) -> None: ...            # 一致态就绪后调用一次
-        async def on_tick(self, tick: dict) -> None: ... # fut.tick:<合约>
-        async def on_bar(self, bar: dict) -> None: ...   # fut.bar:<合约>:<周期>
-        async def on_order(self, order: dict) -> None: ...  # order:*（含自己的单）
-        async def on_trade(self, trade: dict) -> None: ...
-        async def on_position(self, data: dict) -> None: ...
-        async def on_account(self, data: dict) -> None: ...
-        async def on_resync(self, snapshot: dict) -> None: ...  # full_resync 校准
+        async def on_tick(self, tick: Tick) -> None: ... # fut.tick:<合约>
+        async def on_bar(self, bar: Bar) -> None: ...   # fut.bar:<合约>:<周期>
+        async def on_order(self, order: Order) -> None: ...  # order:*（含自己的单）
+        async def on_trade(self, trade: Trade) -> None: ...
+        async def on_position(self, data: PositionSnapshot) -> None: ...
+        async def on_account(self, data: AccountView | Account) -> None: ...
+        async def on_resync(self, snapshot: ResyncResult) -> None: ...  # full_resync 校准
         async def on_consistency(self, consistent: bool) -> None: ...
 
         await strategy.run(ws_url=..., rest_base=..., token=...)
 
-    类内下单恒走 :meth:`place_order`（自动幂等键 + 一致性守卫）；策略代码
+    类内下单恒走 ``self.client.place_order``（自动幂等键 + 一致性守卫）；策略代码
     **不直接触碰 WS 帧**——连接、续传、补发、重同步都是 SDK 的事。
+    Strategy 不转发下单/重试/管理命令，只用 ``self.client``。
 """
 
 from __future__ import annotations
@@ -28,8 +29,28 @@ import asyncio
 import logging
 from typing import Any
 
-from .client import ClientConfig, PlaceReceipt, PQClient
+from .client import ClientConfig, PQClient
 from .errors import InconsistentStateError, PlaceOrderError, UnknownOutcome
+from .models import (
+    Account,
+    AccountView,
+    Bar,
+    Order,
+    PositionSnapshot,
+    ResyncResult,
+    Tick,
+    Trade,
+)
+from .models import (
+    Account,
+    AccountView,
+    Bar,
+    Order,
+    PositionSnapshot,
+    ResyncResult,
+    Tick,
+    Trade,
+)
 from .protocol import Event
 
 log = logging.getLogger("powerquant")
@@ -48,9 +69,8 @@ class Strategy:
     topics: list[str] = ["order:*", "trade:*", "position:*", "account:*"]
     #: subscribe.filter（pre-seq 会话级过滤：account/asset/kind，字段内 OR、字段间 AND）。
     filter: dict[str, list[str]] | None = None
-    #: 行情来源偏好（hello.md_source）：None = 不带该键（落服务端设置默认）；
-    #: 显式 "auto" / "local" / "official" 锁定（"auto" 压过服务端设置默认）。
-    md_source: str | None = None
+    #: 行情订阅通道（三段 gateway id，如 "md:ctp:default"）；topics 含行情 topic 时必填。
+    channel: str | None = None
 
     def __init__(self) -> None:
         self.client: PQClient | None = None
@@ -75,7 +95,6 @@ class Strategy:
             token=token,
             session=self.session,
             request_timeout=request_timeout,
-            md_source=self.md_source,
         )
         client = PQClient(cfg)
         self.client = client
@@ -83,9 +102,10 @@ class Strategy:
         client.add_resync_handler(self._on_resync_safe)
         client.add_state_handler(self._on_state_safe)
         try:
-            await client.start(
+            await client.connect(
                 topics if topics is not None else self.topics,
                 self.filter,
+                channel=self.channel,
             )
             # 启动校准失败保持不一致态：等恢复一致后再调 on_start（不抢跑）
             while not self._stopped.is_set() and not client.consistent:
@@ -119,41 +139,7 @@ class Strategy:
         except (asyncio.TimeoutError, asyncio.CancelledError):
             task.cancel()
 
-    # ------------------------------------------------------------ 下单面（范式入口）
-
-    async def place_order(
-        self,
-        *,
-        account: str,
-        inst: str,
-        direction: str,
-        offset: str = "open",
-        order_type: str = "gfd",
-        price: float | None = None,
-        volume: int,
-        client_order_id: str | None = None,
-    ) -> PlaceReceipt:
-        """幂等下单（一致性守卫在 SDK；详见 :meth:`PQClient.place_order`）。"""
-        if self.client is None:
-            raise RuntimeError("策略未运行（run/start_in_task 之后再下单）")
-        return await self.client.place_order(
-            account=account,
-            inst=inst,
-            direction=direction,
-            offset=offset,
-            order_type=order_type,
-            price=price,
-            volume=volume,
-            client_order_id=client_order_id,
-        )
-
-    async def retry(
-        self, receipt_or_cid: PlaceReceipt | str, **overrides: Any
-    ) -> PlaceReceipt:
-        """断线后持同键重试（同键不产生第二笔柜台单）。"""
-        if self.client is None:
-            raise RuntimeError("策略未运行")
-        return await self.client.retry_place_order(receipt_or_cid, **overrides)
+    # ------------------------------------------------------------ 一致性面
 
     @property
     def consistent(self) -> bool:
@@ -177,7 +163,11 @@ class Strategy:
             payload = ev.data if kind in ("position", "account") else _row_of(ev)
             await self._safe(lambda: fn(payload))
 
-    async def _on_resync_safe(self, snapshot: dict[str, Any]) -> None:
+    async def _on_resync_safe(self, snapshot: ResyncResult) -> None:
+        if snapshot.get("reason") == "sync_init":
+            # 签票前的应用失败必须回传给客户端，不能继续确认。
+            await self.on_resync(snapshot)
+            return
         await self._safe(lambda: self.on_resync(snapshot))
 
     async def _on_state_safe(self, consistent: bool) -> None:
@@ -204,25 +194,25 @@ class Strategy:
     async def on_stop(self) -> None:
         """停止前调用。"""
 
-    async def on_tick(self, tick: dict[str, Any]) -> None:
+    async def on_tick(self, tick: Tick) -> None:
         """行情 tick（data = Tick 行）。"""
 
-    async def on_bar(self, bar: dict[str, Any]) -> None:
+    async def on_bar(self, bar: Bar) -> None:
         """final bar（data = Bar 行）。"""
 
-    async def on_order(self, order: dict[str, Any]) -> None:
+    async def on_order(self, order: Order) -> None:
         """订单回报（data = Order 行；source = strategy:<token-id> 归因）。"""
 
-    async def on_trade(self, trade: dict[str, Any]) -> None:
+    async def on_trade(self, trade: Trade) -> None:
         """成交回报。"""
 
-    async def on_position(self, data: dict[str, Any]) -> None:
+    async def on_position(self, data: PositionSnapshot) -> None:
         """持仓更新（data = {account, positions:[...]}，净额模型）。"""
 
-    async def on_account(self, data: dict[str, Any]) -> None:
+    async def on_account(self, data: AccountView | Account) -> None:
         """账户资金更新。"""
 
-    async def on_resync(self, snapshot: dict[str, Any]) -> None:
+    async def on_resync(self, snapshot: ResyncResult) -> None:
         """full_resync / 启动校准：用 REST 快照对齐内部状态后再交易。"""
 
     async def on_consistency(self, consistent: bool) -> None:

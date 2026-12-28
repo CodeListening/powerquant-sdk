@@ -4,6 +4,21 @@
   "title": "subscribe 参数（订阅制；整体替换 topics）",
   "type": "object",
   "required": ["topics"],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "topics": {
+            "contains": {
+              "type": "string",
+              "pattern": "^(\\*|(fut|stock|idx|fund|opt|cont|combo)\\.(tick|bar|\\*)(:|$))"
+            }
+          }
+        }
+      },
+      "then": { "required": ["channel"], "properties": { "channel": { "minLength": 1 } } }
+    }
+  ],
   "properties": {
     "topics": {
       "type": "array",
@@ -43,7 +58,7 @@
     },
     "channel": {
       "type": "string",
-      "description": "通道过滤（additive）：本连接只收 data.channel 等值帧；显式给出时压过 hello.md_source 偏好，此时 bar 帧不投递（通道过滤只作用于 tick，语义与 12-13 引入时一致）"
+      "description": "行情订阅通道（三段 gateway id 唯一口径 `md:<type>:<label>`，如 `md:ctp:default`）：topics 含行情 topic（tick/bar/市场通配或全量 *）时必填，缺/空 → malformed（details 带 channel/op/candidates）；纯交易 topic（order/trade/position/account）可省略。裸 label / 两段 / 旧别名（official、ctp-default 等）一律 malformed「通道不存在」，无隐式兜底；hello 选源已退役，本键是唯一的行情路由；本连接只收该通道实例的行情帧，策略自动扩张亦按该通道落盘（未入 md_channels 的已注册网关走 canonical 兜底）"
     }
   }
 }

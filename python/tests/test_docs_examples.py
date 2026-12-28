@@ -8,15 +8,20 @@ from pathlib import Path
 
 import powerquant
 from powerquant import (
+    ChannelRequiredError,
     ClientConfig,
     CommandError,
     GateDenied,
-    PERIODS,
     PlaceOrderError,
+    PlaceOrderInconsistentError,
     PlaceReceipt,
     PQClient,
+    PQError,
     Strategy,
+    SyncInconsistentError,
+    UnsupportedFeature,
 )
+from powerquant.protocol import PERIODS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,8 +54,16 @@ def test_error_hierarchy() -> None:
     assert issubclass(CommandError, powerquant.PQError)
     assert issubclass(PlaceOrderError, CommandError)
     assert issubclass(GateDenied, CommandError)
+    assert issubclass(UnsupportedFeature, CommandError)
+    assert issubclass(ChannelRequiredError, PQError)
+    assert not issubclass(ChannelRequiredError, ValueError)
+    assert not issubclass(ChannelRequiredError, CommandError)
+    assert issubclass(PlaceOrderInconsistentError, PlaceOrderError)
+    assert not issubclass(PlaceOrderInconsistentError, SyncInconsistentError)
     e = CommandError("malformed", "bad", cmd="get_orders")
-    assert (e.code, e.message, e.cmd) == ("malformed", "bad", "get_orders")
+    assert (e.code, e.message, e.cmd, e.details, e.suggestion) == (
+        "malformed", "bad", "get_orders", None, None,
+    )
     po = PlaceOrderError("risk_rejected", "[gate] no", "cid-1")
     assert (po.code, po.message, po.client_order_id, po.cmd) == (
         "risk_rejected",
@@ -58,8 +71,30 @@ def test_error_hierarchy() -> None:
         "cid-1",
         "place_order",
     )
-    gd = GateDenied("forbidden", "denied")
-    assert (gd.code, gd.message) == ("forbidden", "denied")
+    gd = GateDenied("forbidden", "denied", details={"op": "place_order"}, suggestion="换 token")
+    assert (gd.code, gd.message, gd.cmd) == ("forbidden", "denied", None)
+    assert (gd.details, gd.suggestion) == ({"op": "place_order"}, "换 token")
+
+
+def test_root_exports_remove_low_level_surface() -> None:
+    removed = (
+        "BarGenerator",
+        "ClientOrderIdGenerator",
+        "ENVELOPE_VERSION",
+        "ERROR_CODES",
+        "PERIODS",
+        "TOPIC_ASSETS",
+        "TOPIC_KINDS",
+        "build_hello_params",
+        "build_subscribe_params",
+        "parse_frame",
+        "validate_filter",
+        "validate_pattern",
+        "validate_topic",
+        "ws_subprotocols",
+    )
+    for name in removed:
+        assert name not in powerquant.__all__ and not hasattr(powerquant, name), name
 
 
 def test_api_md_public_symbols_match_all() -> None:
@@ -77,15 +112,38 @@ def test_api_md_public_symbols_match_all() -> None:
 
 
 def test_public_signatures_align_docs() -> None:
-    assert list(inspect.signature(PQClient.rest_get).parameters) == ["self", "path", "params"]
-    sig = inspect.signature(PQClient.request)
-    assert sig.parameters["transport"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert sig.parameters["transport"].default == "rest"
+    for removed in (
+        "request", "rest_get", "rest_cmd", "get_strategies", "sync_init", "sync_confirm",
+        "get_security_list", "start",
+        "create_token", "get_tokens", "update_token", "get_token_secret", "revoke_token", "delete_token",
+    ):
+        assert not hasattr(PQClient, removed), f"PQClient 仍暴露 W-7 删除/私有方法 {removed}"
+    sig_connect = inspect.signature(PQClient.connect)
+    assert list(sig_connect.parameters) == ["self", "topics", "filter", "resync_on_start", "channel"]
+    for acct_method in (
+        "get_accounts", "get_funds", "get_positions", "get_position_details",
+        "get_orders", "get_order", "get_trades", "get_account_instruments",
+        "get_order_by_client_id", "cancel_order", "resync",
+    ):
+        params = list(inspect.signature(getattr(PQClient, acct_method)).parameters.values())
+        acct_p = params[1]
+        assert acct_p.name == "account" and acct_p.default is inspect.Parameter.empty, (
+            f"{acct_method} 第一参数须为必填 account"
+        )
+    assert list(inspect.signature(PQClient.get_instruments).parameters)[1:] == [
+        "channel", "market", "kind", "q", "limit", "offset",
+    ]
     sig_po = inspect.signature(PQClient.place_order)
     assert sig_po.parameters["price"].default is None
+    assert sig_po.parameters["offset"].default is inspect.Parameter.empty
+    assert "sync_ticket" not in sig_po.parameters
     assert "order_type" in sig_po.parameters
-    sig_cp = inspect.signature(PQClient.close_position)
-    assert list(sig_cp.parameters)[:4] == ["self", "account", "inst", "volume"]
+    sig_retry = inspect.signature(PQClient.retry_place_order)
+    assert list(sig_retry.parameters) == ["self", "context"]
+    for removed in ("futures_order", "stock_order", "close_position", "flatten_all"):
+        assert not hasattr(PQClient, removed), f"PQClient 仍暴露 {removed}"
+    for removed in ("place_order", "futures_order", "stock_order", "retry"):
+        assert not hasattr(Strategy, removed), f"Strategy 仍转发 {removed}"
     assert PERIODS == (
         "M1",
         "M2",
@@ -157,18 +215,26 @@ def test_docs_no_stale_retry_or_channels() -> None:
     assert "先建流、后快照、成功才一致" in guide
     assert "REST 快照校准" in guide and "on_start" in guide
     assert "partial" in guide and "failed" in guide
+    doc01 = (ROOT / "docs" / "01-行情订阅策略.md").read_text(encoding="utf-8")
+    assert "self.place_order" not in doc01
+    assert "self.client.place_order" in doc01
+    example = (ROOT / "examples" / "place_and_cancel.py").read_text(encoding="utf-8")
+    assert "self.place_order" not in example
 
 
 def test_strategy_annotations_complete() -> None:
     import typing
 
-    assert typing.get_type_hints(Strategy.place_order)["return"] is PlaceReceipt
-    assert typing.get_type_hints(Strategy.retry)["return"] is PlaceReceipt
+    assert typing.get_type_hints(PQClient.place_order)["return"] is PlaceReceipt
+    assert typing.get_type_hints(PQClient.retry_place_order)["return"] is PlaceReceipt
     cfg_fields = set(ClientConfig.__dataclass_fields__)
-    assert {"ws_url", "rest_base", "token", "session", "ping_timeout", "md_source"} <= cfg_fields
+    assert {"ws_url", "rest_base", "token", "session", "ping_timeout"} <= cfg_fields
     assert "strategy_id" not in cfg_fields and "instance_id" not in cfg_fields
     assert "account" in PlaceReceipt.__dataclass_fields__
-    # Strategy 类属性：session / filter；无 strategy_id
+    assert "RetryContext" in powerquant.__all__
+    # Strategy 类属性：session / filter；无 strategy_id；不转发交易命令
     assert hasattr(Strategy, "session") and hasattr(Strategy, "filter")
     assert not hasattr(Strategy, "strategy_id")
     assert not hasattr(Strategy, "instance_id")
+    for removed in ("place_order", "futures_order", "stock_order", "retry"):
+        assert not hasattr(Strategy, removed)

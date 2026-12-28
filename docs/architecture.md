@@ -34,7 +34,7 @@ flowchart LR
 
 | 面 | 承载 | 机器正本 |
 |---|---|---|
-| REST | 17 条 GET 快照查询 + `POST /api/v1/cmd` 全部命令（信封 `{v:1, req_id, cmd, params}` → 同一应答信封） | [`openapi.yaml`](strategy-api/openapi.yaml) |
+| REST | 18 条 GET 路由（17 Read + `/api/v1/tokens` Admin，含 `/api/v1/discover`）+ `POST /api/v1/cmd` 全部命令（信封 `{v:1, req_id, cmd, params}` → 同一应答信封） | [`openapi.yaml`](strategy-api/openapi.yaml) |
 | WS | 上行只许 `hello` / `subscribe` / `unsubscribe` / `ping` 四命令；下行 = 事件推送 + 这四命令的应答 + 心跳 | [`asyncapi.yaml`](strategy-api/asyncapi.yaml) |
 
 在 WS 连接上发送四命令之外的任何命令（含未知命令名）会收到 `ok=false`、`error.code = malformed`、`error.message` 以 `[ws_command_removed]` 起头的拒绝信封，命令**不被执行**——命令请改走 `POST /api/v1/cmd`。
@@ -87,9 +87,9 @@ sequenceDiagram
   participant D as PowerQuant 桌面端
   S->>SDK: run(ws_url, token)
   SDK->>D: WS 握手（子协议 pq.v1, pq-token.base64url(token)）
-  SDK->>D: hello（仅 md_source 选源偏好，不声明身份）
-  D-->>SDK: hello 应答
-  SDK->>D: subscribe（topics + session 续传基线 + filter 可选）
+  SDK->>D: hello（空参数；不声明身份、无选源字段）
+  D-->>SDK: hello 应答（connected_ms）
+  SDK->>D: subscribe（topics + 显式 channel + session 续传基线 + filter 可选）
   D-->>SDK: subscribe 应答（gap 判定：无缺口 / replay / full_resync）
   SDK->>D: REST 快照校准（accounts / positions / orders 三路）
   D-->>SDK: 三路全成 → consistent = true
@@ -104,8 +104,8 @@ sequenceDiagram
 
 **启动顺序是「先建流、后快照、成功才一致」**：
 
-1. `run()` 起托管运行：WS 握手（子协议携带凭证，URL 不出现 token）→ `hello`（只带行情选源偏好 `md_source`，**不声明身份**——身份由凭证承载）；
-2. `subscribe`：topics + `session`（续传基线）+ 可选 `filter`（订阅过滤）；
+1. `run()` 起托管运行：WS 握手（子协议携带凭证，URL 不出现 token）→ `hello`（空参数，**不声明身份**——身份由凭证承载；选源字段 `md_source` 已退役）；
+2. `subscribe`：topics + 显式 `channel`（三段 gateway id；含行情 topic 时必填）+ `session`（续传基线）+ 可选 `filter`（订阅过滤）；
 3. REST 快照校准：accounts / positions / orders 三路全部成功才置 `consistent = true`；任一路失败保持不一致态，`on_resync` 载荷带 `partial / failed / errors` 出声，启动阶段不会抢跑 `on_start`；
 4. 进入事件泵：行情与回报事件经回调投递（回调不会因不一致态暂停；**下单**由守卫拦截）；
 5. `stop()` 优雅收尾：异常 / Ctrl-C 同样保证 `on_stop` + 关闭连接，并失败所有在途请求（不悬挂）。
@@ -150,7 +150,7 @@ sequenceDiagram
 **三条铁律（契约语义，SDK 已执法）：**
 
 1. **受理 ≠ 成交**：`place_order` 应答 `ok=true` 只表示已受理（过了风控进柜台）；终态以订单/成交事件与查询为准。
-2. **幂等键**：`client_order_id` 按（账户 + 键）幂等——断线重放同键只产生一笔柜台单；不同身份撞同键被拒。SDK 自动生成键 `<session>/<日期>/<随机因子>/<序号>`（随机因子跨进程重启防撞键）；重试**恒用同一个键**（`retry_place_order(receipt, ...)` 还原原单、只换显式覆盖项）。服务端幂等注册表镜像持久化在数据目录（`idem_state.json`），重启后自动恢复；文件损坏/版本未知时 fail-closed（拒绝带幂等键下单并出声，不静默放行）。
+2. **幂等键**：`client_order_id` 按（账户 + 键）幂等——断线重放同键只产生一笔柜台单；不同身份撞同键被拒。SDK 自动生成键 `<session>/<日期>/<随机因子>/<序号>`（随机因子跨进程重启防撞键）；重试**恒用同一个键**（`retry_place_order(receipt.context)` 仅接受含原账户/原键/原参数的 `RetryContext`，禁止覆盖改单与换键）。服务端幂等注册表镜像持久化在数据目录（`idem_state.json`），重启后自动恢复；文件损坏/版本未知时 fail-closed（拒绝带幂等键下单并出声，不静默放行）。
 3. **分歧窗口**：应答错误码 `timeout` / `unreachable`（或本地请求超时、传输异常）= 成败未知非终态。SDK 自动按幂等键查询对账（用真实下单账户）：确认受理 → `reconciled=True`；仍未知 → 抛 `UnknownOutcome` 由策略决策——**任何情况下都不自动补发第二笔**，禁止换键补发。
 
 风控语义：拒单错误码恒为 `risk_rejected`，message 形如 `[gate名] 原因`（如 `[order_volume] 手数超限`）——按码分流处理，不要解析文案。常见 gate 见 [`troubleshooting.md`](troubleshooting.md#risk_rejected风控拒单)。
@@ -226,5 +226,5 @@ flowchart TB
 
 - **契约单源**：机器可读契约只有 [`docs/strategy-api/`](strategy-api/README.md) 一份；`docs/contract.md` 是同版本人类可读稿，不双重定义。改形状必须服务端 + 两套 SDK + 契约文档同波改（三方同步律），版本政策见 [`versioning.md`](versioning.md)。
 - **事件词表**：topic 形状、资产/类别/周期词表、通配与过滤规则见 [`topics.md`](topics.md)。
-- **历史查询与行情选源**：`kline` / `latest_bar` 的 `source`（`auto` / `local` / `official`）与 bar `extra.src` 核验语义见 [`topics.md`](topics.md) 与 Python 文档《行情订阅策略》。
+- **历史/快照读面与行情路由**：`get_bars` / `get_snapshots` 按显式三段 `channel` 选实例（旧 `kline`/`latest_bar`/`quote` 与 `source` 参数已删；历史零行回 `empty`）与 bar `extra.src` 核验语义见 [`topics.md`](topics.md) 与 Python 文档《行情订阅策略》。
 - **错误与排查**：错误码表与场景处置见 [`troubleshooting.md`](troubleshooting.md)。

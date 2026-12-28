@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sync_confirm.rsp.json",
+  "title": "sync_confirm 成功应答 data（签发/续期 sync_ticket）",
+  "type": "object",
+  "required": ["sync_ticket", "consistent", "renewed"],
+  "properties": {
+    "sync_ticket": {
+      "type": "object",
+      "required": ["ticket_id", "session", "watermark_seq", "epoch", "expires_at"],
+      "properties": {
+        "ticket_id": { "type": "string", "description": "票据 id（place_order.sync_ticket 传此 ticket_id 字符串）" },
+        "session": { "type": "string" },
+        "watermark_seq": { "type": "integer", "minimum": 0 },
+        "epoch": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "description": "过期时刻（epoch 毫秒）；过期/断线/epoch 变 → inconsistent，须重同步或重确认" },
+        "expires_at_ms": { "type": "integer", "description": "与 expires_at 同值（additive 显式单位别名）" }
+      }
+    },
+    "consistent": { "type": "boolean", "const": true },
+    "renewed": { "type": "boolean", "description": "true = 已有未过期票据续期（ticket_id 不变）；false = 新签发" }
+  }
+}

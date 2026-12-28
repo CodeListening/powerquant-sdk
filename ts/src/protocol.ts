@@ -1,6 +1,6 @@
 /** 信封 v1 协议面（与服务端契约词表同源，零发明）。 */
 
-import { PQError } from "./errors.js";
+import { PQError, rspErrorPayload } from "./errors.js";
 
 export type Json = Record<string, unknown>;
 
@@ -17,7 +17,7 @@ const isTradeKind = (kind: string): boolean => (TRADE_KINDS as readonly string[]
 export const ERROR_CODES = [
   "unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist",
   "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid",
-  "trading_session_offline", "unauthorized", "forbidden",
+  "trading_session_offline", "unauthorized", "forbidden", "unsupported", "inconsistent",
 ] as const;
 /** canonical 14 档周期（与契约词表一致）。 */
 export const PERIODS = [
@@ -51,7 +51,7 @@ export interface Rsp {
   cmd: string;
   ok: boolean;
   data?: Json;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; details: Json | null; suggestion: string | null };
 }
 
 export interface Event {
@@ -105,10 +105,9 @@ export function validateFilter(value: unknown): SubscribeFilter {
   return out;
 }
 
-/** 构造 hello 参数（0.3.0：不声明身份，仅 md_source / manifest）。 */
-export function buildHelloParams(mdSource?: string, manifest?: Json): Json {
+/** 构造 hello 参数（不声明身份、不带选源偏好；仅插件 manifest）。 */
+export function buildHelloParams(manifest?: Json): Json {
   const params: Json = {};
-  if (mdSource) params.md_source = mdSource;
   if (manifest !== undefined) params.manifest = manifest;
   return params;
 }
@@ -165,11 +164,8 @@ export function parseFrame(text: string): Rsp | Event | null {
       cmd: String(obj.cmd ?? ""),
       ok: Boolean(obj.ok),
       data: obj.data && typeof obj.data === "object" ? (obj.data as Json) : undefined,
-      error: err && typeof err === "object"
-        ? {
-            code: String((err as Json).code ?? "unknown"),
-            message: String((err as Json).message ?? ""),
-          }
+      error: err && typeof err === "object" && !Array.isArray(err)
+        ? rspErrorPayload({ error: err })
         : undefined,
     };
   }

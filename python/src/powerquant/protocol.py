@@ -62,6 +62,8 @@ ERROR_CODES: tuple[str, ...] = (
     "trading_session_offline",
     "unauthorized",
     "forbidden",
+    "unsupported",
+    "inconsistent",
 )
 
 
@@ -115,13 +117,10 @@ def validate_filter(value: Any) -> dict[str, list[str]]:
 
 
 def build_hello_params(
-    md_source: str | None = None,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """构造 hello 参数（0.3.0：不声明身份，仅 md_source / manifest）。"""
+    """构造 hello 参数（不声明身份、不带选源偏好；仅插件 manifest）。"""
     params: dict[str, Any] = {}
-    if md_source:
-        params["md_source"] = md_source
     if manifest is not None:
         params["manifest"] = manifest
     return params

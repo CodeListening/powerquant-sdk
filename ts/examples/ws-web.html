@@ -9,7 +9,7 @@
 1. 桌面端已在运行，本机服务默认 http://127.0.0.1:9600，WS 地址 ws://127.0.0.1:9600/ws。
 2. 本页不用 SDK，用浏览器原生 WebSocket 裸接，演示会话四命令里的 hello + subscribe 与事件接收：
    - 信封 v1：请求 `{v:1, req_id, cmd, params}`；应答 `{v:1, type:"rsp", ...}`；事件 `{v:1, type:"event", topic, ts, seq, data}`；
-   - `hello` params：`{md_source?, manifest?}`（不声明身份）；`subscribe` params：`topics`（整体替换）+ `session` + 可选 `filter{account?,asset?,kind?}`。
+   - `hello` params：`{}`（不声明身份、无选源字段；插件面另带 `manifest`）；`subscribe` params：`topics`（整体替换）+ `session` + 可选 `filter{account?,asset?,kind?}` + 含行情 topic 时必填 `channel`（三段 gateway id，如 `md:ctp:default`）。
 3. 鉴权恒开（含 loopback，无免鉴权通道）：必须填 Token；浏览器不能设 WS 握手头，
    改用 WS 子协议 `Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>`（本页用
    `new WebSocket(url, protocols)` 报价；token 只留页面内存，不写 localStorage/sessionStorage、不打印）。
@@ -106,7 +106,7 @@
       log(`<= rsp cmd=${frame.cmd} ok=${frame.ok}` + (frame.ok ? "" : ` error=${JSON.stringify(frame.error)}`));
       if (frame.cmd === "hello") {
         if (!frame.ok) { setStatus("hello 失败", "err"); return; }
-        send("subscribe", { topics: [`fut.tick:${$("symbol").value.trim()}`], session: sessionId });
+        send("subscribe", { channel: "md:ctp:default", topics: [`fut.tick:${$("symbol").value.trim()}`], session: sessionId });
       } else if (frame.cmd === "subscribe") {
         if (!frame.ok) { setStatus("subscribe 失败", "err"); return; }
         setStatus("已订阅，等待 tick…", "ok");
@@ -143,7 +143,7 @@
     ws.onopen = () => {
       log("=> WS 已连接（subprotocol=" + ws.protocol + "）");
       setStatus("已连接，hello…");
-      // hello 不声明身份：只带 md_source（缺省不带）
+      // hello 不声明身份、无选源字段：空参数
       send("hello", {});
       state.pingTimer = setInterval(() => send("ping", {}), 20000);
     };

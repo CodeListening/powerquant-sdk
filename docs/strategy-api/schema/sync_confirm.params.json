@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sync_confirm.params.json",
+  "title": "sync_confirm 参数（校验水位连续后签票/续期）",
+  "type": "object",
+  "required": ["session", "applied_seq"],
+  "additionalProperties": false,
+  "properties": {
+    "session": { "type": "string", "minLength": 1, "description": "会话 id（须已在 hub 建立留存态：先 sync_init 或 subscribe{session}）" },
+    "applied_seq": { "type": "integer", "minimum": 0, "description": "客户端已连续应用的事件序号；REST-only snapshot_only 模式须等于 sync_init 返回的 watermark_seq" },
+    "mode": {
+      "enum": ["snapshot_only"],
+      "description": "REST-only 快照原子性复核（唯一可选值）：要求 snapshot 与 confirm 之间 hub 水位未推进且 applied_seq == watermark_seq；水位推进 → inconsistent{seq_gap}，须重拉快照。WS 客户省略该键，走 applied_seq 连续性校验"
+    }
+  }
+}

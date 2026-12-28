@@ -52,7 +52,8 @@ SDK 与桌面端目前均免费使用。如有商业支持需求，请通过仓�
 
 ## 升级 0.4.0 有什么不兼容？重启后幂等状态会丢吗？
 
-- **0.4.0（BREAKING）**：交易/账户四类 topic 去 asset 前缀——`order:<symbol>` / `trade:<symbol>` / `position:<account>` / `account:<account>`（通配 `order:*` / `trade:*` / `position:*` / `account:*`）；旧形 `fut.order:*` 等拒收，`fut.*` 通配不再罩住交易事件。另新增 `delete_token` / `deleteToken`（`token_delete`，物理删除、不留墓碑、id 可复用）。迁移步骤见 [`versioning.md`](versioning.md)。
+- **0.4.0（BREAKING）**：交易/账户四类 topic 去 asset 前缀——`order:<symbol>` / `trade:<symbol>` / `position:<account>` / `account:<account>`（通配 `order:*` / `trade:*` / `position:*` / `account:*`）；旧形 `fut.order:*` 等拒收，`fut.*` 通配不再罩住交易事件。另新增 `delete_token` / `deleteToken`（`token_delete`，物理删除、不留墓碑；仅未用于下单的 id 可复用，W-10 起已用于下单的 id 持久占用不可复用）。迁移步骤见 [`versioning.md`](versioning.md)。
+- **W-10（服务端历史归属收敛，破坏性）**：旧形订单 `source`（`strategy:<id>@<hash8>`）服务端拒收并要求先离线迁移；token id 首次用于下单即持久占用，撤销/物理删除后不可复用；SDK 侧不生成旧形 `source`，无需改调用代码。
 - **幂等不会因重启丢失**：服务端幂等注册表镜像持久化在数据目录 `idem_state.json`，桌面端重启后自动恢复；文件损坏/版本未知时 fail-closed（拒绝带幂等键下单并出声），按桌面端日志提示处置，不要绕过或换新键补发。
 
 ## 收到 `gap.advice` / 断线提示怎么办？

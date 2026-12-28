@@ -1,12 +1,25 @@
-"""SDK 同步：md_source 透传、历史上游 source、on_bar 原样透传（走假服务端）。"""
+"""SDK 同步：hello 无参、历史上游 source、on_bar 原样透传（走假服务端）。"""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
+from pathlib import Path
 
 import pytest
 
-from powerquant import Strategy
+from powerquant import (
+    ChannelRequiredError,
+    CommandError,
+    GateDenied,
+    PlaceOrderError,
+    PlaceOrderInconsistentError,
+    PQError,
+    Strategy,
+    SyncInconsistentError,
+    UnsupportedFeature,
+)
 from powerquant.client import ClientConfig, PQClient
 
 from mock_server import DEFAULT_TEST_TOKEN, MockPQServer
@@ -27,18 +40,19 @@ def no_rest(monkeypatch) -> None:
     async def fast_resync(self, *, reason: str) -> None:
         self._set_consistent(True)
 
-    monkeypatch.setattr(PQClient, "resync", fast_resync)
+    monkeypatch.setattr(PQClient, "_resync_session", fast_resync)
 
 
 def mk_strategy(cls: type[Strategy]) -> Strategy:
     return cls()
 
 
-async def test_default_hello_omits_md_source(monkeypatch) -> None:
-    """基类缺省不带 md_source 键（落服务端设置默认 market_data.md_source_default）。"""
+async def test_hello_sends_no_params(monkeypatch) -> None:
+    """hello 不带 md_source / 身份字段；行情订阅 channel 显式声明。"""
 
     class DefaultStrategy(Strategy):
         session = "sdk-sync-default"
+        channel = "md:ctp:default"
         topics = ["fut.bar:rb2701.SHFE:M1"]
 
     no_rest(monkeypatch)
@@ -52,136 +66,71 @@ async def test_default_hello_omits_md_source(monkeypatch) -> None:
         assert hello == {}
         assert "md_source" not in hello
         assert "strategy_id" not in hello and "instance_id" not in hello
-        assert server.subscribe_records[-1].session == "sdk-sync-default"
+        await wait_until(lambda: bool(server.subscribe_records))
+        rec = server.subscribe_records[-1]
+        assert rec.session == "sdk-sync-default"
+        assert rec.channel == "md:ctp:default"
         await s.stop()
 
 
-@pytest.mark.parametrize("value", ["auto", "local", "official"])
-async def test_subclass_md_source_in_hello(monkeypatch, value: str) -> None:
-    """子类显式 md_source 生效并随 hello 发出（auto 为显式锁定合并流）。"""
+async def test_strategy_market_topic_requires_explicit_channel(monkeypatch) -> None:
+    """缺 channel 的策略行情订阅本地拒（ChannelRequiredError），不发 subscribe。"""
 
-    class ExplicitStrategy(Strategy):
-        session = "sdk-sync-explicit"
-        md_source = value
+    class NoChannel(Strategy):
+        session = "sdk-sync-chan"
         topics = ["fut.bar:rb2701.SHFE:M1"]
 
     no_rest(monkeypatch)
     async with MockPQServer() as server:
-        s = mk_strategy(ExplicitStrategy)
-        s.start_in_task(
-            server.ws_url, rest_base="http://127.0.0.1:1", token=DEFAULT_TEST_TOKEN
-        )
-        await wait_until(lambda: bool(server.hello_seen))
-        assert server.hello_seen[-1] == {"md_source": value}
-        await s.stop()
+        s = mk_strategy(NoChannel)
+        with pytest.raises(ChannelRequiredError):
+            await s.run(server.ws_url, rest_base="http://127.0.0.1:1", token=DEFAULT_TEST_TOKEN)
+        assert server.subscribe_records == []
 
 
-async def test_invalid_md_source_rejected_before_hello(monkeypatch) -> None:
-    """词表外 md_source 客户端即拒，不建连、不发 hello。"""
-
-    class BadStrategy(Strategy):
-        session = "sdk-sync-bad"
-        md_source = "all"
-        topics = ["fut.bar:rb2701.SHFE:M1"]
-
-    no_rest(monkeypatch)
-    async with MockPQServer() as server:
-        s = mk_strategy(BadStrategy)
-        with pytest.raises(ValueError, match="md_source"):
-            await s.run(server.ws_url, rest_base="http://127.0.0.1:1")
-        assert server.hello_seen == []
-        assert server.received_frames == []
-        assert s.client is None
-
-    with pytest.raises(ValueError, match="md_source"):
-        PQClient(ClientConfig(ws_url="ws://127.0.0.1:1/ws", md_source="server"))
-
-
-async def test_kline_source_param_shape() -> None:
-    """kline：缺省 limit=100、不带 source；显式值透传；词表外客户端拒。"""
+async def test_legacy_kline_quote_removed_get_bars_and_snapshots_explicit() -> None:
+    """W-5：kline()/quote() 已删；历史/快照改走显式 channel 的 get_bars/get_snapshots。"""
+    assert not hasattr(PQClient, "kline")
+    assert not hasattr(PQClient, "quote")
     client = PQClient(ClientConfig(ws_url="ws://127.0.0.1:1/ws"))
     seen: list[tuple[str, dict]] = []
 
-    async def fake_rest_get(path: str, params=None):
-        seen.append((path, dict(params or {})))
+    async def fake_rest_cmd(cmd: str, params: dict):
+        seen.append((cmd, dict(params)))
         return {"bars": []}
 
-    client.rest_get = fake_rest_get  # type: ignore[method-assign]
-    await client.kline("au2612.SHFE")
-    assert seen[-1] == (
-        "/api/v1/kline",
-        {"symbol": "au2612.SHFE", "period": "M1", "limit": "100"},
+    client._rest_cmd = fake_rest_cmd  # type: ignore[method-assign]
+    with pytest.raises(ChannelRequiredError):
+        await client.get_bars("au2612.SHFE")
+    with pytest.raises(ChannelRequiredError):
+        await client.get_snapshots(["au2612.SHFE"])
+    assert seen == []
+    await client.get_bars(
+        "au2612.SHFE", "M5", channel="md:pq:default", limit=50,
+        begin_date=1000, end_date=2000,
     )
-    assert "source" not in seen[-1][1]
-    for src in ("auto", "local", "official"):
-        await client.kline("au2612.SHFE", "M5", 50, source=src)
-        assert seen[-1][1] == {
-            "symbol": "au2612.SHFE",
-            "period": "M5",
-            "limit": "50",
-            "source": src,
-        }
-    with pytest.raises(ValueError, match="source"):
-        await client.kline("au2612.SHFE", source="bogus")
-    await client.close()
-
-
-async def test_kline_range_params_and_validation() -> None:
-    """kline 新参数形：位置 limit / count 弃用别名 / begin-end 半开区间 / 本地校验。"""
-    client = PQClient(ClientConfig(ws_url="ws://127.0.0.1:1/ws"))
-    seen: list[dict] = []
-
-    async def fake_rest_get(path: str, params=None):
-        seen.append(dict(params or {}))
-        return {"bars": [], "actual_begin_ts": None, "actual_end_ts": None}
-
-    client.rest_get = fake_rest_get  # type: ignore[method-assign]
-    # 位置参数第 3 位 = limit（旧调用语义不变）
-    await client.kline("au2612.SHFE", "M5", 50)
-    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M5", "limit": "50"}
-    # 缺省 limit=100
-    await client.kline("au2612.SHFE")
-    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1", "limit": "100"}
-    # count 弃用别名 → 映射为 limit（wire 无 count 键）
-    await client.kline("au2612.SHFE", count=25)
-    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1", "limit": "25"}
-    assert "count" not in seen[-1]
-    # count 与显式 limit 同传拒（含显式 limit=100，不能按默认值硬判）
-    for kwargs in ({"limit": 50, "count": 50}, {"limit": 100, "count": 5}, {"limit": None, "count": 5}):
-        with pytest.raises(ValueError, match="count"):
-            await client.kline("au2612.SHFE", **kwargs)
-    # limit=None 省略 limit 键（不截断）
-    await client.kline("au2612.SHFE", limit=None)
-    assert seen[-1] == {"symbol": "au2612.SHFE", "period": "M1"}
-    assert "limit" not in seen[-1]
-    # begin_date/end_date 给值才进参数
-    await client.kline("au2612.SHFE", begin_date=1000, end_date=2000)
-    assert seen[-1] == {
-        "symbol": "au2612.SHFE",
-        "period": "M1",
-        "limit": "100",
-        "begin_date": "1000",
-        "end_date": "2000",
-    }
-    await client.kline("au2612.SHFE", begin_date=1000)
-    assert seen[-1]["begin_date"] == "1000" and "end_date" not in seen[-1]
-    await client.kline("au2612.SHFE", end_date=2000)
-    assert seen[-1]["end_date"] == "2000" and "begin_date" not in seen[-1]
-    # 非法 limit/count 本地拒（bool 不是整数）
-    for bad in (0, -1, True, False, 1.5, "5"):
-        with pytest.raises(ValueError, match="limit"):
-            await client.kline("au2612.SHFE", limit=bad)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="count"):
-            await client.kline("au2612.SHFE", count=bad)  # type: ignore[arg-type]
-    # 非法 begin_date/end_date 与 begin>end 本地拒
-    for bad in (-1, True, False, 1.5, "1000"):
-        with pytest.raises(ValueError, match="begin_date"):
-            await client.kline("au2612.SHFE", begin_date=bad)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="end_date"):
-            await client.kline("au2612.SHFE", end_date=bad)  # type: ignore[arg-type]
+    assert seen[-1] == (
+        "get_bars",
+        {
+            "symbol": "au2612.SHFE", "period": "M5", "channel": "md:pq:default",
+            "limit": 50, "begin_date": 1000, "end_date": 2000,
+        },
+    )
+    with pytest.raises(TypeError):
+        await client.get_bars("au2612.SHFE", channel="md:pq:default", source="auto")
+    with pytest.raises(ValueError, match="limit"):
+        await client.get_bars("au2612.SHFE", channel="md:pq:default", limit=0)
     with pytest.raises(ValueError, match="begin_date"):
-        await client.kline("au2612.SHFE", begin_date=2000, end_date=1000)
-    assert len(seen) == 7  # 以上被拒调用均未发请求
+        await client.get_bars(
+            "au2612.SHFE", channel="md:pq:default", begin_date=2000, end_date=1000
+        )
+    await client.get_snapshots(["au2612.SHFE"], channel="md:pq:default")
+    assert seen[-1] == (
+        "get_snapshots",
+        {"symbols": ["au2612.SHFE"], "channel": "md:pq:default"},
+    )
+    with pytest.raises(TypeError):
+        await client.get_snapshots(["au2612.SHFE"], channel="md:pq:default", source="auto")
     await client.close()
 
 
@@ -190,6 +139,7 @@ async def test_on_bar_passes_frames_through_untouched(monkeypatch) -> None:
 
     class BarStrategy(Strategy):
         session = "sdk-sync-bar"
+        channel = "md:ctp:default"
         topics = ["fut.bar:rb2701.SHFE:M1"]
 
         def __init__(self) -> None:
@@ -256,3 +206,123 @@ async def test_on_bar_passes_frames_through_untouched(monkeypatch) -> None:
         assert s.bars[1]["extra"]["forming"] is True
         assert s.bars[1]["extra"]["src"] == "local"
         await s.stop()
+
+
+def test_s4_new_methods_python_ts_sync() -> None:
+    """双包同步：S4 七方法 Python 签名 ↔ TS 驼峰名（漂移即红）。"""
+    ts = (Path(__file__).resolve().parents[2] / "ts" / "src" / "client.ts").read_text(
+        encoding="utf-8"
+    )
+    expected = {
+        ("ensure_md_subscribed", "ensureMdSubscribed"):
+            ("symbols", "channel", "source"),
+        ("get_bars", "getBars"):
+            ("symbol", "period", "channel", "limit", "begin_date", "end_date"),
+        ("get_snapshots", "getSnapshots"):
+            ("symbols", "channel"),
+        ("get_instruments", "getInstruments"):
+            ("channel", "market", "kind", "q", "limit", "offset"),
+        ("get_f10", "getF10"): ("symbol", "channel", "section"),
+        ("get_finance", "getFinance"): ("symbol", "channel"),
+        ("get_xdxr", "getXdxr"): ("symbol", "channel"),
+        ("get_channel_caps", "getChannelCaps"): ("channel",),
+    }
+    for (py_name, ts_name), fields in expected.items():
+        params = tuple(
+            p for p in inspect.signature(getattr(PQClient, py_name)).parameters
+            if p != "self"
+        )
+        assert params == fields, f"{py_name} 签名漂移: {params}"
+        assert re.search(rf"\basync {ts_name}\(", ts), f"TS 缺方法 {ts_name}"
+
+
+def test_channel_required_python_ts_sync() -> None:
+    """双包同步：ChannelRequiredError 与显式 channel 口径，默认 channel 已删（漂移即红）。"""
+    root = Path(__file__).resolve().parents[2]
+    py_client = (root / "python" / "src" / "powerquant" / "client.py").read_text(encoding="utf-8")
+    ts_client = (root / "ts" / "src" / "client.ts").read_text(encoding="utf-8")
+    ts_errors = (root / "ts" / "src" / "errors.ts").read_text(encoding="utf-8")
+    ts_index = (root / "ts" / "src" / "index.ts").read_text(encoding="utf-8")
+    assert issubclass(ChannelRequiredError, PQError)
+    assert not issubclass(ChannelRequiredError, ValueError)
+    assert not issubclass(ChannelRequiredError, CommandError)
+    assert "default_channel" not in ClientConfig.__dataclass_fields__
+    assert "def _require_channel(" in py_client
+    assert "def _resolve_channel(" not in py_client
+    assert "ChannelRequiredError extends PQError" in ts_errors
+    assert "ChannelRequiredError" in ts_index
+    assert "defaultChannel" not in ts_client
+    assert "private _requireChannel(" in ts_client
+    assert "private _resolveChannel(" not in ts_client
+    m = re.search(r"CHANNEL_REQUIRED_MSG = '([^']+)'", ts_client)
+    assert m and str(ChannelRequiredError()) == m.group(1)
+
+
+def test_retry_context_and_order_surface_python_ts_sync() -> None:
+    """W-6 双包同步：单一 place/retry 上下文、无糖衣/手传票/close/flatten/Strategy 转发。"""
+    from powerquant import RetryContext
+    root = Path(__file__).resolve().parents[2]
+    py_client = (root / "python" / "src" / "powerquant" / "client.py").read_text(encoding="utf-8")
+    py_strategy = (root / "python" / "src" / "powerquant" / "strategy.py").read_text(encoding="utf-8")
+    ts_client = (root / "ts" / "src" / "client.ts").read_text(encoding="utf-8")
+    ts_strategy = (root / "ts" / "src" / "strategy.ts").read_text(encoding="utf-8")
+    ts_errors = (root / "ts" / "src" / "errors.ts").read_text(encoding="utf-8")
+    for name in ("futures_order", "stock_order", "close_position", "flatten_all"):
+        assert not hasattr(PQClient, name)
+        assert f"def {name}(" not in py_client
+    for name in ("futuresOrder", "stockOrder", "closePosition", "flattenAll"):
+        assert f"async {name}(" not in ts_client
+    assert "async place_order(" not in py_strategy
+    assert "async retry(" not in py_strategy
+    assert "placeOrder(" not in ts_strategy and "retryPlaceOrder(" not in ts_strategy
+    # 单一 place：无手传票；无默认 open 本地补齐
+    assert "sync_ticket: str | dict" not in py_client
+    assert '"sync_ticket": ticket' in py_client
+    assert 'offset="open"' not in py_client
+    assert 'p.offset ?? "open"' not in ts_client
+    assert "syncTicket?" not in ts_client
+    # 单一 retry：仅 RetryContext；UnknownOutcome 携带同一上下文
+    assert set(RetryContext.__dataclass_fields__) == {
+        "account", "client_order_id", "inst", "direction", "offset",
+        "order_type", "price", "volume",
+    }
+    assert "export interface RetryContext" in ts_client
+    assert "readonly context: import(\"./client.js\").RetryContext | null;" in ts_errors
+    assert "readonly queryCmd = \"get_order_by_client_id\";" in ts_errors
+    assert "self.context = context" in (root / "python" / "src" / "powerquant" / "errors.py").read_text(encoding="utf-8")
+    assert "self.query_cmd = \"get_order_by_client_id\"" in (root / "python" / "src" / "powerquant" / "errors.py").read_text(encoding="utf-8")
+
+
+def test_error_hierarchy_and_root_exports_python_ts_sync() -> None:
+    """双包同步：捕获基类/错误 payload 字段口径与根导出收敛（漂移即红）。"""
+    root = Path(__file__).resolve().parents[2]
+    ts_errors = (root / "ts" / "src" / "errors.ts").read_text(encoding="utf-8")
+    ts_index = (root / "ts" / "src" / "index.ts").read_text(encoding="utf-8")
+    assert issubclass(GateDenied, CommandError)
+    assert issubclass(PlaceOrderInconsistentError, PlaceOrderError)
+    assert not issubclass(PlaceOrderInconsistentError, SyncInconsistentError)
+    assert issubclass(UnsupportedFeature, CommandError)
+    assert "export class GateDeniedError extends CommandError" in ts_errors
+    assert "export class PlaceOrderInconsistentError extends PlaceOrderError" in ts_errors
+    assert "export class UnsupportedFeatureError extends CommandError" in ts_errors
+    assert "UnsupportedFeature as" not in ts_index
+    assert "UnsupportedFeatureError" in ts_index
+    for snippet in (
+        "BarGenerator", "TickLike", "createClientOrderIdGenerator", "buildHelloParams",
+        "buildSubscribeParams", "validateFilter", "validateTopic", "validatePattern",
+        "wsSubprotocols", "parseFrame", "newReqId", "b64urlNoPad", "rspErrorPayload",
+        "ENVELOPE_VERSION", "ERROR_CODES", "PERIODS", "TOPIC_ASSETS", "TOPIC_KINDS",
+        "FILTER_KEYS", "WS_PROTOCOL", "WS_TOKEN_PREFIX",
+    ):
+        assert snippet not in ts_index, f"ts index 仍导出低层面: {snippet}"
+    # Python 侧低层面只在内部模块；根面保留公开事件/回执/配置/错误判别
+    import powerquant
+    for snippet in (
+        "BarGenerator", "ClientOrderIdGenerator", "build_hello_params",
+        "build_subscribe_params", "validate_filter", "validate_topic",
+        "validate_pattern", "ws_subprotocols", "parse_frame",
+    ):
+        assert snippet not in powerquant.__all__ and not hasattr(powerquant, snippet)
+    assert {"Req", "Rsp", "Event", "PlaceReceipt", "ClientConfig", "PQClient", "Strategy"} <= set(
+        powerquant.__all__
+    )

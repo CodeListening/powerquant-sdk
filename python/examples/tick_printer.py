@@ -11,6 +11,7 @@ from powerquant import Strategy
 
 
 class TickPrinter(Strategy):
+    channel = "md:ctp:default"  # 改为本机实际通道
     session = "tick-printer/demo-01"
     topics = ["fut.tick:rb2701.SHFE"]  # 换成 "fut.tick:<合约>"；"fut.tick:*" 订阅全部
 

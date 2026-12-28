@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sync_init.params.json",
+  "title": "sync_init 参数（建立/重置会话同步态，返回原子快照与水位）",
+  "type": "object",
+  "required": ["session"],
+  "additionalProperties": false,
+  "properties": {
+    "session": { "type": "string", "minLength": 1, "description": "会话 id（不可空白）；与 subscribe{session} 共用会话留存态键" },
+    "transport": {
+      "enum": ["rest", "ws"],
+      "default": "rest",
+      "description": "传输形态：rest（缺省，REST-only 用 mode:\"snapshot_only\" 签票）| ws（WS 客户应用事件至 applied_seq >= watermark_seq 后 sync_confirm）"
+    }
+  }
+}

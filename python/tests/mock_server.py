@@ -46,8 +46,91 @@ def decode_ws_token(proto: str) -> str | None:
 class SubscribeRecord:
     topics: list[str] = field(default_factory=list)
     session: str | None = None
+    channel: str | None = None
     last_seq: int | None = None
     filter: dict[str, Any] | None = None
+
+
+
+def make_account_view(account: str = "acct1", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "account": account, "available": 100.0, "close_profit": 0.0, "commission": 0.0,
+        "dynamic_balance": 100.0, "frozen": 0.0, "margin": 0.0, "position_model": "computed",
+        "position_profit": 0.0, "static_balance": 100.0, "market_value": 0.0,
+        "trading_day": "20261228", "source": "computed",
+    }
+    row.update(kw)
+    return row
+
+
+def make_order(account: str = "acct1", order_id: str = "ord-1", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "order_id": order_id, "order_ref": f"{account}/1", "account": account,
+        "inst": "rb2705.SHFE", "direction": "buy", "offset": "open", "order_type": "gfd",
+        "price": 3200.0, "volume": 1, "traded_volume": 0, "avg_trade_price": None,
+        "status": "submitted", "source": "strategy:test", "channel": "ctp",
+        "ts": 1765500000000, "updated_ts": 1765500000000,
+    }
+    row.update(kw)
+    return row
+
+
+def make_position_row(account: str = "acct1", inst: str = "rb2705.SHFE", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "account": account, "avg_price": 3200.0, "direction": "buy", "float_profit": 0.0,
+        "frozen": 0, "has_last": False, "inst": inst, "margin": 3200.0, "position_model": "netting",
+        "today_position": 1, "volume": 1, "yd_position": 0,
+    }
+    row.update(kw)
+    return row
+
+
+def make_position_detail(account: str = "acct1", inst: str = "rb2705.SHFE", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "account": account, "inst": inst, "direction": "buy", "hedge": "speculation",
+        "trade_id": "t-1", "volume": 1, "open_price": 3200.0, "open_date": "20261228",
+        "trade_type": "1", "position_profit_by_date": 0.0, "position_profit_by_trade": 0.0,
+        "close_profit_by_date": 0.0, "close_profit_by_trade": 0.0, "margin": 3200.0,
+        "exchange_margin": 3200.0, "last_settlement_price": 3200.0, "settlement_price": 3200.0,
+        "trading_day": "20261228", "comb_inst": "",
+    }
+    row.update(kw)
+    return row
+
+
+def make_trade(account: str = "acct1", trade_id: str = "t-1", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "trade_id": trade_id, "order_id": "ord-1", "account": account, "inst": "rb2705.SHFE",
+        "direction": "buy", "offset": "open", "price": 3200.0, "volume": 1, "ts": 1765500000000,
+    }
+    row.update(kw)
+    return row
+
+
+def make_account_instrument(symbol: str = "rb2705.SHFE", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "symbol": symbol, "name": "螺纹", "exchange": "SHFE", "product_class": "1",
+        "product_id": "rb", "expire_date": "202705",
+        "margin": {"long_by_money": 0.1, "short_by_money": 0.1},
+        "commission": {
+            "open_by_money": None, "open_by_volume": 3.0, "close_by_money": None,
+            "close_by_volume": 3.0, "close_today_by_money": None, "close_today_by_volume": 0.0,
+            "strike_by_money": None, "strike_by_volume": None, "source": "ctp_product",
+        },
+    }
+    row.update(kw)
+    return row
+
+
+def make_discover_channel(cid: str = "md:stock-local1:default", **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": cid, "type": cid.split(":")[1] if cid.count(":") >= 1 else "stock-local1",
+        "label": "default", "display_name": "Stock Local1", "status": "connected",
+        "connected": True, "requires_login": False, "ops": ["subscribe_tick", "get_bars"],
+        "ops_count": 2, "caps_count": 2, "latency_ms": None, "last_data_ts": None,
+    }
+    row.update(kw)
+    return row
 
 
 class MockPQServer:
@@ -95,8 +178,28 @@ class MockPQServer:
         #: HTTP 状态覆盖（GET 用 path，POST cmd 用 "cmd:<cmd>"）+ 挂起命令集合
         self.rest_status: dict[str, int] = {}
         self.hang_cmds: set[str] = set()
+        # ---- S4 场景开关
+        #: 这些命令恒回 unsupported（message 点名通道与能力）。
+        self.unsupported_cmds: set[str] = set()
+        #: 老 server：不认识 S4 新命令，恒回 malformed「未知命令」。
+        self.old_server: bool = False
+        #: get_channel_caps 应答行（默认一行，双通道场景由测试置两行）。
+        self.caps_rows: list[dict[str, Any]] = [
+            {
+                "gateway": "stock-local1:default",
+                "id": "md:stock-local1:default",
+                "channel": "default",
+                "type": "stock-local1",
+                "connected": True,
+                "domains": ["market_data", "history", "universe", "company_info", "finance"],
+                "commands": [
+                    "md_subscribe", "get_bars", "get_security_list", "get_f10",
+                    "get_finance", "get_xdxr",
+                ],
+            }
+        ]
 
-        self.accounts: list[dict[str, Any]] = [{"account": "acct1", "available": 100.0}]
+        self.accounts: list[dict[str, Any]] = [make_account_view("acct1", available=100.0)]
         self.positions: list[dict[str, Any]] = []
         self.position_details: list[dict[str, Any]] = []
         self.orders: list[dict[str, Any]] = []
@@ -106,6 +209,20 @@ class MockPQServer:
         self.quotes: list[dict[str, Any]] = []
         self.bars: list[dict[str, Any]] = []
         self._order_seq = 0
+        #: 幂等受理镜像：键 (account, client_order_id) -> {params(去票), row}
+        self.idem_orders: dict[tuple[str, str], dict[str, Any]] = {}
+        #: True = 下一笔新受理先入幂等镜像、再回 timeout（模拟受理后回执丢失）
+        self.lose_place_reply_once: bool = False
+        #: True = 下一笔 place_order 正常受理后回包截断（非 JSON）
+        self.truncate_next_place_response: bool = False
+        #: True = 下一笔 place_order 回包为损坏的 gzip（触发 httpx.DecodingError）
+        self.gzip_corrupt_next_place_response: bool = False
+        #: 可选响应变异钩子：fn(rsp_dict, method, path, body) -> rsp_dict
+        self.rsp_mutator: Any = None
+        self.sync_seq = 0
+        self.sync_epoch = 0
+        self.ticket_no = 0
+        self.tickets: dict[str, int] = {}
 
         # ---- 鉴权 / token 状态面
         #: secret -> {id, permission}
@@ -214,11 +331,17 @@ class MockPQServer:
             await self._conn.send(raw)
 
     async def drop_connection(self) -> None:
-        """模拟服务端断开（客户端应自动重连）。"""
+        """模拟服务端断开（客户端应自动重连）；断线旧票作废。"""
+        self.tickets.clear()
         if self._conn is not None:
             conn, self._conn = self._conn, None
             with contextlib.suppress(Exception):
                 await conn.close()
+
+    def expire_tickets(self) -> None:
+        """模拟票据过期（服务端按 TTL 判定）。"""
+        for tid in list(self.tickets):
+            self.tickets[tid] = 0
 
     # ------------------------------------------------------------ WS 协议处置
 
@@ -300,6 +423,7 @@ class MockPQServer:
                         SubscribeRecord(
                             topics=list(params.get("topics") or []),
                             session=params.get("session"),
+                            channel=params.get("channel"),
                             last_seq=params.get("last_seq"),
                             filter=params.get("filter"),
                         )
@@ -420,10 +544,31 @@ class MockPQServer:
                 )
             else:
                 status, rsp = await self._handle_http(method, path, params, body, auth)
+                if self.rsp_mutator is not None:
+                    rsp = self.rsp_mutator(rsp, method, path, body)
             payload = json.dumps(rsp, ensure_ascii=False).encode("utf-8")
+            extra_header = ""
+            if (
+                self.truncate_next_place_response
+                and method == "POST"
+                and path == "/api/v1/cmd"
+                and (body or {}).get("cmd") == "place_order"
+            ):
+                self.truncate_next_place_response = False
+                payload = b'{"v":1,"ok":true,"data":'
+            if (
+                self.gzip_corrupt_next_place_response
+                and method == "POST"
+                and path == "/api/v1/cmd"
+                and (body or {}).get("cmd") == "place_order"
+            ):
+                self.gzip_corrupt_next_place_response = False
+                payload = b"not-a-gzip-body"
+                extra_header = "Content-Encoding: gzip\r\n"
             writer.write(
                 f"HTTP/1.1 {status} OK\r\n"
                 "Content-Type: application/json; charset=utf-8\r\n"
+                f"{extra_header}"
                 f"Content-Length: {len(payload)}\r\n"
                 "Connection: close\r\n\r\n".encode("ascii")
                 + payload
@@ -488,15 +633,17 @@ class MockPQServer:
                 return 200, _rsp(
                     "-", path, {"ok": True, "data": {"tokens": self._public_token_rows(), "count": len(self._public_token_rows())}}
                 )
+            if self.old_server and path == "/api/v1/discover":
+                return 404, _rsp("-", "discover", {"ok": False, "error": {"code": "not_found", "message": "mock 老 server 无 GET /api/v1/discover"}})
             cmap = {
                 "/api/v1/accounts": "get_accounts",
+                "/api/v1/funds": "funds",
+                "/api/v1/discover": "discover",
                 "/api/v1/positions": "get_positions",
                 "/api/v1/orders": "orders",
                 "/api/v1/trades": "trades",
                 "/api/v1/position_details": "position_details",
                 "/api/v1/account_instruments": "get_account_instruments",
-                "/api/v1/quote": "quote",
-                "/api/v1/kline": "kline",
             }
             cmd = cmap.get(path, path)
             if status in (401, 403):
@@ -519,35 +666,168 @@ class MockPQServer:
 
         return 404, _rsp("-", "http", {"ok": False, "error": {"code": "malformed", "message": f"mock 未实现 {method} {path}"}})
 
+    _S4_CMDS = frozenset(
+        {"md_subscribe", "get_bars", "get_snapshots", "get_detail", "get_security_list",
+         "get_f10", "get_finance", "get_xdxr", "get_channel_caps", "discover_channels"}
+    )
+
+    def _ticket_error(self, params: dict[str, Any], reason: str, message: str) -> dict[str, Any]:
+        return {"ok": False, "error": {
+            "code": "inconsistent",
+            "message": message,
+            "details": {
+                "account": params.get("account"), "op": "place_order", "reason": reason,
+                "client_order_id": params.get("client_order_id"),
+                "query_cmd": "get_order_by_client_id",
+                "resync_hint": "请重新同步（sync_init → 应用快照 → sync_confirm）后再试",
+            },
+            "suggestion": "请重新同步后再试",
+        }}
+
     async def _script_for_cmd(self, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.rest_cmd_script.get(cmd):
             return self.rest_cmd_script[cmd].pop(0)
-        if cmd == "place_order":
-            if self.place_order_script:
-                return self.place_order_script.pop(0)
-            self._order_seq += 1
+        if cmd in self.unsupported_cmds:
             return {
-                "ok": True,
-                "data": {
-                    "accepted": True,
-                    "order_ref": f"acct1/20261220/{self._order_seq:06d}",
-                    "client_order_id": params.get("client_order_id"),
-                    "state": "accepted",
-                    "source": "strategy:test-admin",
+                "ok": False,
+                "error": {
+                    "code": "unsupported",
+                    "message": f'[unsupported] 通道 "{params.get("channel") or "push"}" 不支持 {cmd}',
                 },
             }
+        if self.old_server and cmd in (
+            self._S4_CMDS | {"sync_init", "sync_confirm", "md_unsubscribe"}
+        ):
+            return {"ok": False, "error": {"code": "malformed", "message": f"未知命令 {cmd}"}}
+        if cmd in self._S4_CMDS:
+            if cmd == "get_snapshots" and not self.quotes:
+                return {"ok": False, "error": {
+                    "code": "empty",
+                    "message": f"快照全缺席（{params.get('symbols')}）",
+                    "details": {
+                        "channel": params.get("channel"), "op": cmd,
+                        "symbols": params.get("symbols") or [], "reason": "no_data",
+                    },
+                }}
+            if cmd == "get_bars" and params.get("source") is not None:
+                return {"ok": False, "error": {
+                    "code": "malformed",
+                    "message": "source 非法（已退役；按显式 channel 取数）",
+                }}
+            if cmd == "get_bars" and not self.bars:
+                return {"ok": False, "error": {
+                    "code": "empty",
+                    "message": "区间内无 bar（上游无行情数据，合法零行列表）",
+                    "details": {
+                        "channel": params.get("channel"), "op": cmd,
+                        "symbol": params.get("symbol"), "period": params.get("period", "D1"),
+                        "begin_date": params.get("begin_date"), "end_date": params.get("end_date"),
+                        "limit": params.get("limit"), "reason": "no_data",
+                    },
+                }}
+            return {"ok": True, "data": self._s4_cmd_data(cmd, params)}
+        if cmd == "sync_init":
+            return {"ok": True, "data": {
+                "session": params["session"], "transport": params["transport"],
+                "watermark_seq": self.sync_seq, "epoch": self.sync_epoch,
+                "snapshot": {"orders": self.orders, "trades": self.trades,
+                             "accounts": self.accounts, "positions": self.positions},
+            }}
+        if cmd == "sync_confirm":
+            self.ticket_no += 1
+            tid = f"ticket-{self.ticket_no}"
+            expires = int(time.time() * 1000) + 300000
+            self.tickets[tid] = expires
+            return {"ok": True, "data": {"consistent": True, "sync_ticket": {
+                "session": params["session"], "ticket_id": tid,
+                "watermark_seq": self.sync_seq, "epoch": self.sync_epoch,
+                "expires_at": expires,
+            }}}
+        if cmd == "md_unsubscribe":
+            return {"ok": True, "data": {"removed_symbols": params["symbols"]}}
+        if cmd == "place_order":
+            # W-9：拒绝任意 source 自报字段（含 null/非字符串），票据门之前零副作用
+            if "source" in params:
+                msg = "place_order 不再接受 source 自报字段；来源由服务端按凭证绑定"
+                return {"ok": False, "error": {
+                    "code": "malformed", "message": msg,
+                    "details": {"account": params.get("account") or "", "op": "place_order", "reason": msg},
+                }}
+            if self.place_order_script:
+                return self.place_order_script.pop(0)
+            raw = params.get("sync_ticket")
+            # W-8：只收字符串 ticket_id，对象/其他类型/空白一律按缺票拒
+            tid = raw.strip() if isinstance(raw, str) else ""
+            if not tid:
+                return self._ticket_error(params, "ticket_missing", "缺少同步票据")
+            if tid not in self.tickets:
+                return self._ticket_error(params, "ticket_invalid", "票据无效或已作废")
+            if self.tickets[tid] <= int(time.time() * 1000):
+                return self._ticket_error(params, "ticket_expired", "票据已过期")
+            order_params = {k: v for k, v in params.items() if k != "sync_ticket"}
+            account = str(order_params.get("account") or "")
+            cid = order_params.get("client_order_id")
+            key = (account, str(cid or ""))
+            if cid:
+                existing = self.idem_orders.get(key)
+                if existing is not None:
+                    if existing["params"] != order_params:
+                        return {"ok": False, "error": {
+                            "code": "malformed",
+                            "message": f"client_order_id 撞键：{account}/{cid} 参数与已占用请求不一致",
+                        }}
+                    return {"ok": True, "data": {**existing["row"], "deduped": True}}
+            self._order_seq += 1
+            row = {
+                "accepted": True,
+                "order_ref": f"acct1/20261220/{self._order_seq:06d}",
+                "client_order_id": params.get("client_order_id"),
+                "state": "accepted",
+                "source": "strategy:test-admin",
+            }
+            if cid:
+                self.idem_orders[key] = {"params": order_params, "row": row}
+            if self.lose_place_reply_once:
+                self.lose_place_reply_once = False
+                return {"ok": False, "error": {
+                    "code": "timeout",
+                    "message": "模拟受理后回执丢失（timeout）",
+                }}
+            return {"ok": True, "data": dict(row)}
         if cmd == "get_order_by_client_id":
             if self.key_query_script:
                 return self.key_query_script.pop(0)
+            key = (str(params.get("account") or ""), str(params.get("client_order_id") or ""))
+            existing = self.idem_orders.get(key)
+            if existing is not None:
+                return {"ok": True, "data": {
+                    "account": key[0], "client_order_id": key[1],
+                    "order_ref": existing["row"]["order_ref"],
+                    "state": existing["row"]["state"],
+                    "source": existing["row"]["source"],
+                }}
+
             return {"ok": False, "error": {"code": "empty", "message": "未知幂等键"}}
         if cmd == "get_order":
-            oid = str(params.get("order_id", ""))
+            oid = str(params.get("order_id") or "").strip()
+            acct = str(params.get("account") or "").strip()
+            if not acct or not oid:
+                return {"ok": False, "error": {"code": "malformed", "message": "account/order_id 必填", "details": {"account": acct, "op": cmd, "reason": "account/order_id 必填", "order_id": oid}}}
             for row in self.orders:
-                if str(row.get("order_id", "")) == oid:
+                if str(row.get("order_id", "")) == oid and row.get("account") == acct:
                     return {"ok": True, "data": row}
-            return {"ok": False, "error": {"code": "empty", "message": f"未知订单号 {oid}"}}
+            return {"ok": False, "error": {"code": "empty", "message": f"未知订单号 {oid}", "details": {"account": acct, "op": cmd, "reason": "not_found", "order_id": oid}}}
+        if cmd == "cancel_order":
+            oid = str(params.get("order_id") or "").strip()
+            acct = str(params.get("account") or "").strip()
+            if not acct or not oid:
+                return {"ok": False, "error": {"code": "malformed", "message": "account/order_id 必填", "details": {"account": acct, "op": cmd, "reason": "account/order_id 必填", "order_id": oid}}}
+            for row in self.orders:
+                if str(row.get("order_id", "")) == oid and row.get("account") != acct:
+                    msg = f"无此在挂订单（可能已成交/已撤/非本会话单）: {oid}"
+                    return {"ok": False, "error": {"code": "malformed", "message": msg, "details": {"account": acct, "op": cmd, "reason": msg, "order_id": oid}}}
+            return {"ok": True, "data": self._default_cmd_data(cmd, params)}
         if cmd in (
-            "cancel_order",
             "get_strategies",
             "get_accounts",
             "get_orders",
@@ -657,6 +937,89 @@ class MockPQServer:
             return {"ok": True, "data": {"deleted": tid}}
         return {"ok": False, "error": {"code": "malformed", "message": f"未知 token 命令 {cmd}"}}
 
+    def _s4_cmd_data(self, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
+        """S4 六命令臂 + md_subscribe 的固定应答（形状对齐 SPEC §6.3 / §6.4）。"""
+        channel = params.get("channel")
+        gateway = channel[3:] if isinstance(channel, str) and channel.startswith("md:") else (channel or "stock-local1:default")
+        symbol = params.get("symbol", "")
+        if cmd == "md_subscribe":
+            return {"symbols": list(params.get("symbols") or []), "channel": channel}
+        if cmd == "get_bars":
+            bars = list(self.bars)
+            actual_begin = bars[0].get("ts") if bars else None
+            actual_end = bars[-1].get("ts") if bars else None
+            return {
+                "symbol": symbol, "period": params.get("period", "D1"),
+                "actual_begin_ts": actual_begin, "actual_end_ts": actual_end,
+                "ts_convention": "end",
+                "bars": bars,
+                "meta": {
+                    "source": "memory", "actual_begin_ts": actual_begin,
+                    "actual_end_ts": actual_end, "gaps": [], "remote": None,
+                },
+            }
+        if cmd == "get_snapshots":
+            rows = list(self.quotes)
+            return {
+                "channel": channel, "count_requested": len(params.get("symbols") or []),
+                "count_returned": len(rows), "missing_symbols": [],
+                "snapshots": rows, "snapshot_saved_at_ms": 0,
+                "note": "行形状 = Tick serde + additive asset_class/source/age_ms",
+            }
+        if cmd == "get_detail":
+            return {
+                "channel": channel, "kind": params.get("kind", "tick"), "symbol": symbol,
+                "begin_ts": params.get("begin_ts", 0), "end_ts": params.get("end_ts"),
+                "limit": params.get("limit", 1000), "count": 1,
+                "ticks": [{"ts": 1765500000000, "last": 1500.0}],
+                "decoded": {"snapshots": 1, "unknown": 0, "malformed": 0},
+            }
+        if cmd == "get_security_list":
+            return {
+                "channel": channel, "gateway": gateway, "data_date": "20261227",
+                "total": 1, "offset": params.get("offset", 0), "limit": params.get("limit", 200),
+                "securities": [
+                    {
+                        "symbol": "600519.SH", "name": "贵州茅台", "exchange": "SH",
+                        "kind": "stock", "price_tick": 0.01, "lot_size": 100,
+                    }
+                ],
+            }
+        if cmd == "get_f10":
+            data = {
+                "channel": channel, "gateway": gateway, "symbol": symbol,
+                "sections": [{"name": "公司概况", "file": f"{symbol}/company.txt", "size": 100}],
+            }
+            if params.get("section"):
+                data.update({"section": params["section"], "text": "F10 正文"})
+            return data
+        if cmd == "get_finance":
+            return {"channel": channel, "gateway": gateway, "symbol": symbol, "reports": []}
+        if cmd == "get_xdxr":
+            return {"channel": channel, "gateway": gateway, "symbol": symbol, "events": []}
+        if cmd == "get_channel_caps":
+            return {"channels": list(self.caps_rows)}
+        if cmd == "discover_channels":
+            return {
+                "count": 1,
+                "channels": [{
+                    "id": "md:stock-local1:default", "type": "stock-local1", "label": "default",
+                    "display_name": "Stock Local1", "status": "connected", "connected": True,
+                    "requires_login": False, "ops": ["subscribe_tick", "get_bars"],
+                    "ops_count": 2, "caps_count": 2, "latency_ms": None, "last_data_ts": None,
+                }],
+                "accounts": [{
+                    "id": "td:ctp:set1", "type": "ctp", "label": "set1", "enabled": True,
+                    "ops": ["place_order", "get_accounts"], "ops_count": 2,
+                }],
+                "permissions": {
+                    "permission": "admin", "local_session": True,
+                    "visible_scopes": ["market_data", "accounts", "trading", "admin"],
+                    "accounts_visible": True,
+                },
+            }
+        return {}
+
     def _default_cmd_data(self, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
         account = params.get("account")
         if cmd == "cancel_order":
@@ -664,7 +1027,8 @@ class MockPQServer:
         if cmd == "get_strategies":
             return {"strategies": list(self.strategies)}
         if cmd == "get_accounts":
-            return {"accounts": list(self.accounts)}
+            rows = [r for r in self.accounts if not account or r.get("account") == account]
+            return {"accounts": rows}
         if cmd == "get_orders":
             rows = [r for r in self.orders if not account or r.get("account") == account]
             status = params.get("status")
@@ -696,6 +1060,14 @@ class MockPQServer:
         account = params.get("account")
         if path == "/api/v1/accounts":
             return {"accounts": list(self.accounts)}
+        if path == "/api/v1/funds":
+            rows = [r for r in self.accounts if not account or r.get("account") == account]
+            out = {"accounts": rows, "count": len(rows)}
+            if not rows:
+                out["note"] = "当前无账户资金记录（合法零行列表，非故障）"
+            return out
+        if path == "/api/v1/discover":
+            return self._s4_cmd_data("discover_channels", {})
         if path == "/api/v1/positions":
             rows = [r for r in self.positions if not account or r.get("account") == account]
             return {"positions": rows, "count": len(rows)}
@@ -720,26 +1092,6 @@ class MockPQServer:
                 "account": account,
                 "count": len(self.instruments),
                 "instruments": list(self.instruments),
-            }
-        if path == "/api/v1/quote":
-            return {"quotes": list(self.quotes)}
-        if path == "/api/v1/kline":
-            bars = list(self.bars)
-            actual_begin = bars[0].get("ts") if bars else None
-            actual_end = bars[-1].get("ts") if bars else None
-            return {
-                "symbol": params.get("symbol", ""),
-                "period": params.get("period", "M1"),
-                "actual_begin_ts": actual_begin,
-                "actual_end_ts": actual_end,
-                "bars": bars,
-                "meta": {
-                    "source": "memory",
-                    "actual_begin_ts": actual_begin,
-                    "actual_end_ts": actual_end,
-                    "gaps": [],
-                    "remote": None,
-                },
             }
         return {}
 

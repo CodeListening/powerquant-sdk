@@ -29,7 +29,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/powerquant/powerquant"
+Homepage = "https://github.com/CodeListening/powerquant-sdk"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/powerquant"]

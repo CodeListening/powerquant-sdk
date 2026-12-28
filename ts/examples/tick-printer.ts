@@ -12,5 +12,5 @@ client.addEventHandler((event) => {
   if (event.topic.startsWith("fut.tick:")) console.log(event.topic, event.data);
 });
 
-await client.connect(["fut.tick:*"]);
+await client.connect(["fut.tick:*"], undefined, "md:ctp:default"); // 行情订阅须显式 channel（改为本机实际通道）
 // 进程退出前：await client.close()

@@ -1,0 +1,1668 @@
+{
+  "$": "Strategy API v1 命令/应答契约向量（凭证身份两案：hello 无身份、source=strategy:<token-id>、token 命令、subscribe.filter；place_order 必填 sync_ticket：字符串/对象显式占位符 __SYNC_TICKET__ 由真分发测试映射真实签发票据，原样无票向量单独拒单；`__SIM1_ORDER_ID__` 占位符映射当前 sim1 非终态首单 order_id，用于 get_order/cancel_order 归属向量）。消费方：crates/server/src/ws/tests.rs（strategy_api_contract_cases，include_str 真分发断言）与 ui/tests/strategyApi.spec.ts（fs 读取，形状/词表镜像）。权威语义：docs/凭证身份与订阅修改方案.md、docs/统一SDK-Gateway-Model规格.md §7 与 docs/strategy-api/。",
+  "$fields": {
+    "id": "用例标识",
+    "setup": "分发前置态：hello=已验签连接（ma token） | plain=已验签只读连接 | idem-replay=同键同身份重放 | idem-conflict=同键跨 token | auth-no-token=无凭证 | auth-readonly=只读凭证 | auth-admin=admin 凭证",
+    "frame": "线上帧（请求信封 {v,req_id,cmd,params}；kind=event 为事件形状样例不分发）；字符串占位符 `__SIM1_ORDER_ID__` 绑定 sim1 在挂/非终态首单号",
+    "expect_ok": "分发后 Rsp.ok 期望（event 形状样例恒 null）",
+    "expect_code": "失败时 error.code 期望",
+    "expect_msg_contains": "失败时 error.message 公共子串",
+    "expect_msg_contains_all": "失败时 error.message 须同时包含的子串列表（可选；歧义点名候选等多数值断言）",
+    "expect_data_keys": "成功时 data 必含键",
+    "expect_details_keys": "失败时 error.details 必含键（§6：无能力/无数据须带请求参数与原因；合法零行列表以 note 注记）",
+    "expect_data_note_contains": "成功时 data.note 或 data.meta.note 须包含的子串（合法零行列表显式注记）",
+    "expect_note": "判别要点"
+  },
+  "rsp_error_details_samples": [
+    {
+      "$": "Error.details + Inconsistent 码形状样例（UNIFY W1 additive；server 命令面出 details 后并入 cases 真分发断言）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-inconsistent",
+        "cmd": "place_order",
+        "ok": false,
+        "error": {
+          "code": "inconsistent",
+          "message": "下单校准态失效，成败未知",
+          "suggestion": "先按键查询订单状态再重试",
+          "details": {
+            "client_order_id": "ma-cross/20261227/0001",
+            "query_cmd": "get_order_by_client_id",
+            "cause": "ticket_expired"
+          }
+        }
+      },
+      "expect_code": "inconsistent",
+      "expect_details_keys": [
+        "client_order_id",
+        "query_cmd",
+        "cause"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "hello-simple",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-hello",
+        "cmd": "hello",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "connected_ms"
+      ],
+      "expect_note": "hello 只确认插件会话，不回显身份/选源字段（无 strategy_id/instance_id/source/md_source）"
+    },
+    {
+      "id": "hello-md-source",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-hello-md",
+        "cmd": "hello",
+        "params": {
+          "md_source": "official"
+        }
+      },
+      "expect_ok": false,
+      "expect_note": "hello 选源已退役：md_source（旧 official/auto）为未知键 fail-closed",
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_source"
+    },
+    {
+      "id": "hello-rejects-legacy-identity",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-hello-legacy",
+        "cmd": "hello",
+        "params": {
+          "strategy_id": "ma-cross"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "strategy_id",
+      "expect_note": "hello 删除 strategy_id/instance_id：未知键 fail-closed"
+    },
+    {
+      "id": "hello-md-source-invalid",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-hello-md-bad",
+        "cmd": "hello",
+        "params": {
+          "md_source": "all"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_source",
+      "expect_note": "hello 选源已退役：任意 md_source 参数均以未知键 malformed 拒收（不建会话）"
+    },
+    {
+      "id": "subscribe-filter",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-filter",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "fut.tick:*",
+            "order:*",
+            "trade:*"
+          ],
+          "channel": "md:ctp:default",
+          "filter": {
+            "account": [
+              "set1"
+            ],
+            "asset": [
+              "fut"
+            ],
+            "kind": [
+              "order",
+              "trade"
+            ]
+          }
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "topics",
+        "filter",
+        "gap"
+      ],
+      "expect_note": "subscribe.filter{account?,asset?,kind?}：字段内 OR、字段间 AND；pre-seq 会话级配置；无 account 维度帧放行（行情 topic 须显式 channel）"
+    },
+    {
+      "id": "subscribe-market-no-channel",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-no-channel",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "fut.tick:rb2705.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "必须显式指定 channel",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "candidates"
+      ],
+      "expect_note": "行情 topic 无 channel 沿 W5 口径拒（details 带 channel/op/candidates，零默认路由）"
+    },
+    {
+      "id": "subscribe-trade-only-no-channel",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-trade",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "order:*",
+            "trade:*"
+          ]
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "topics",
+        "gap"
+      ],
+      "expect_note": "纯交易 topic（order/trade/position/account）无 channel 继续可用"
+    },
+    {
+      "id": "subscribe-filter-empty-array",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-filter-empty",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "order:*"
+          ],
+          "filter": {
+            "account": []
+          }
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不能为空数组",
+      "expect_note": "空数组 malformed（要全收就省略字段）"
+    },
+    {
+      "id": "subscribe-filter-unknown-key",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-filter-unknown",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "order:*"
+          ],
+          "filter": {
+            "bogus": [
+              "x"
+            ]
+          }
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "bogus",
+      "expect_note": "filter 未知键 fail-closed（deny_unknown_fields）"
+    },
+    {
+      "id": "subscribe-explicit-channel",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-ch",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "fut.tick:rb2705.SHFE"
+          ],
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "topics",
+        "channel"
+      ],
+      "expect_note": "显式 subscribe{channel} 必填三段 gateway id；通道过滤照旧执法（hello 选源已退役）"
+    },
+    {
+      "id": "subscribe-resume",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "fut.tick:rb2705.SHFE",
+            "order:*",
+            "trade:*"
+          ],
+          "channel": "md:ctp:default",
+          "session": "ma-cross/i-01",
+          "last_seq": 0
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "topics",
+        "session",
+        "gap"
+      ],
+      "expect_note": "session+last_seq 续传基线（行情 topic 须显式 channel）；切换 filter 须重订阅并 full_resync"
+    },
+    {
+      "id": "event-frame-shape",
+      "setup": "plain",
+      "kind": "event",
+      "frame": {
+        "v": 1,
+        "type": "event",
+        "topic": "fut.tick:rb2705.SHFE",
+        "ts": 1765500000121,
+        "seq": 121,
+        "data": {}
+      },
+      "expect_ok": null,
+      "expect_note": "事件信封形状（不分发）：per-connection seq；回放帧 additive replay=true"
+    },
+    {
+      "id": "order-row-sub-account-event-shape",
+      "setup": "plain",
+      "kind": "event",
+      "frame": {
+        "v": 1,
+        "type": "event",
+        "topic": "order:au2612.SHFE",
+        "ts": 1765500000135,
+        "seq": 135,
+        "data": {
+          "order_id": "ctp:set1:12-7",
+          "order_ref": "7",
+          "account": "set1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "traded_volume": 0,
+          "status": "submitted",
+          "source": "strategy:ma-cross",
+          "channel": "ctp",
+          "ts": 1765500000100,
+          "updated_ts": 1765500000100,
+          "client_order_id": "ma-cross/20261214/0001",
+          "sub_account": "s07"
+        }
+      },
+      "expect_ok": null,
+      "expect_note": "订单行 additive sub_account（SUBACCT M1/M3，形状样例不分发）：服务端按凭证派生归属（请求体自报一律 forbidden）；Some 时出键、None/母级单不出键；词表 [A-Za-z0-9][A-Za-z0-9_-]{0,31}（validate fail-closed）；place_order 真分发向量随 WP-SUB-01/02 落码补"
+    },
+    {
+      "id": "trade-row-sub-account-event-shape",
+      "setup": "plain",
+      "kind": "event",
+      "frame": {
+        "v": 1,
+        "type": "event",
+        "topic": "trade:au2612.SHFE",
+        "ts": 1765500000136,
+        "seq": 136,
+        "data": {
+          "trade_id": "T-7",
+          "order_id": "ctp:set1:12-7",
+          "account": "set1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "price": 3200.0,
+          "volume": 1,
+          "ts": 1765500000130,
+          "sub_account": "s07"
+        }
+      },
+      "expect_ok": null,
+      "expect_note": "成交行 additive sub_account（SUBACCT M2，形状样例不分发）：网关归属透传律——sub_account=Some 的订单其每一条 Order/Trade 均带同值归属（契约面 docs/交易契约.md §3；实现 WP-SUB-02）"
+    },
+    {
+      "id": "place-order-no-ticket-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-po0",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/0000"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "inconsistent",
+      "expect_msg_contains": "缺少 sync_ticket",
+      "expect_note": "原样无票拒单（ticket_missing）：sync_ticket 必填，不占幂等键、不扣风控预留、不发柜台"
+    },
+    {
+      "id": "place-order-object-ticket-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-po0-obj",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/obj-ticket",
+          "sync_ticket": {
+            "ticket_id": "__SYNC_TICKET__"
+          }
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "inconsistent",
+      "expect_msg_contains": "缺少 sync_ticket",
+      "expect_details_keys": [
+        "cause",
+        "reason",
+        "client_order_id",
+        "query_cmd"
+      ],
+      "expect_note": "W-8 对象票拒收：内含真实有效 ticket_id 的 {ticket_id} 对象仍按 ticket_missing（inconsistent）拒单，不占幂等键、不扣风控预留、不发柜台"
+    },
+    {
+      "id": "place-order-source-null-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-w9-s0",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/w9-source-rejected",
+          "source": null
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不再接受 source",
+      "expect_details_keys": ["account", "op", "reason"],
+      "expect_note": "W-9 source=null 拒收：无票亦先 malformed（票据门之前），不占幂等键、不落单、无风控预留、无柜台调用"
+    },
+    {
+      "id": "place-order-source-self-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-w9-s1",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/w9-source-rejected",
+          "source": "strategy:contract-ma"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不再接受 source",
+      "expect_details_keys": ["account", "op", "reason"],
+      "expect_note": "W-9 source=等于本人拒收：来源由服务端按凭证绑定，零副作用"
+    },
+    {
+      "id": "place-order-source-spoof-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-w9-s2",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/w9-source-rejected",
+          "source": "strategy:spoofed@deadbeef"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不再接受 source",
+      "expect_details_keys": ["account", "op", "reason"],
+      "expect_note": "W-9 source=冒名他人拒收：无改绑/无 strategy.source_self_report 审计，零副作用"
+    },
+    {
+      "id": "place-order-source-nonstring-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-w9-s3",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/w9-source-rejected",
+          "source": {"declared": "manual"}
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不再接受 source",
+      "expect_details_keys": ["account", "op", "reason"],
+      "expect_note": "W-9 source=对象等非字符串一律 malformed 拒收（Option<Value> 探测键存在），零副作用"
+    },
+    {
+      "id": "place-order-idempotent",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-po1",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/0001",
+          "sync_ticket": "__SYNC_TICKET__"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "accepted",
+        "order_ref",
+        "client_order_id",
+        "state",
+        "source"
+      ],
+      "expect_note": "受理 ≠ 成交：source=服务端按凭证身份派生 strategy:<token-id>（无 @hash8）"
+    },
+    {
+      "id": "place-order-replay-same-key",
+      "setup": "idem-replay",
+      "frame": {
+        "v": 1,
+        "req_id": "c-po2",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/0001",
+          "sync_ticket": "__SYNC_TICKET__"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "accepted",
+        "order_ref",
+        "deduped",
+        "state"
+      ],
+      "expect_note": "断线重放同键：deduped=true、同 order_ref、柜台只一笔"
+    },
+    {
+      "id": "place-order-conflict-across-strategies",
+      "setup": "idem-conflict",
+      "frame": {
+        "v": 1,
+        "req_id": "c-po3",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1,
+          "client_order_id": "ma-cross/20261214/0001",
+          "sync_ticket": "__SYNC_TICKET__"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "撞键",
+      "expect_note": "不同 token id 撞同键拒并出声（source 不同天然隔离）"
+    },
+    {
+      "id": "get-order-by-client-id",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-q1",
+        "cmd": "get_order_by_client_id",
+        "params": {
+          "account": "sim1",
+          "client_order_id": "ma-cross/20261214/0001"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "account",
+        "client_order_id",
+        "order_ref",
+        "source",
+        "state"
+      ],
+      "expect_note": "按键查询：state 词表 = accepted/rejected/unknown/filled + 订单状态机 canonical token"
+    },
+    {
+      "id": "get-order-by-client-id-unknown",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-q2",
+        "cmd": "get_order_by_client_id",
+        "params": {
+          "account": "sim1",
+          "client_order_id": "never-seen-key"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "empty",
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason",
+        "client_order_id"
+      ],
+      "expect_note": "未知幂等键 empty（fail-closed 正确语义非故障）；details 回显关键参数 account/client_order_id 与 reason"
+    },
+    {
+      "id": "get-order-own-account-hit",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-go1",
+        "cmd": "get_order",
+        "params": {
+          "account": "sim1",
+          "order_id": "__SIM1_ORDER_ID__"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "order_id",
+        "account",
+        "inst",
+        "status",
+        "source"
+      ],
+      "expect_note": "get_order 显式 account 本账户命中返回 canonical Order 行（与 get_orders 列表项同形）"
+    },
+    {
+      "id": "get-order-cross-account-empty",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-go2",
+        "cmd": "get_order",
+        "params": {
+          "account": "sim-other",
+          "order_id": "__SIM1_ORDER_ID__"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "empty",
+      "expect_msg_contains": "未知订单号",
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason",
+        "order_id"
+      ],
+      "expect_note": "跨账户按号查询回 empty（与未知订单同码同文案模板），不泄漏属主账户/订单数据"
+    },
+    {
+      "id": "get-order-blank-account-malformed",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-go3",
+        "cmd": "get_order",
+        "params": {
+          "account": "  ",
+          "order_id": "__SIM1_ORDER_ID__"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason",
+        "order_id",
+        "expected_fields"
+      ],
+      "expect_note": "get_order account 空白拒 malformed（expected_fields 点名 account）"
+    },
+    {
+      "id": "cancel-order-blank-account-malformed",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-co1",
+        "cmd": "cancel_order",
+        "params": {
+          "account": "",
+          "order_id": "__SIM1_ORDER_ID__"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason",
+        "order_id",
+        "expected_fields"
+      ],
+      "expect_note": "cancel_order account 空串拒 malformed（expected_fields 点名 account），不触网关"
+    },
+    {
+      "id": "cancel-order-cross-account-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-co2",
+        "cmd": "cancel_order",
+        "params": {
+          "account": "sim-other",
+          "order_id": "__SIM1_ORDER_ID__"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "无此在挂订单",
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason",
+        "order_id"
+      ],
+      "expect_note": "跨账户撤单与撤未知单同码（malformed）同文案模板，0 存在性泄漏且不撤原账户单"
+    },
+    {
+      "id": "strategies-list-snapshot",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sl",
+        "cmd": "get_strategies",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "strategies"
+      ],
+      "expect_note": "get_strategies = 握手验签连接注册表快照；行形状 {token_id, name, session, connected_ms}（md_source 已退役）"
+    },
+    {
+      "id": "denied-unauthorized",
+      "setup": "auth-no-token",
+      "frame": {
+        "v": 1,
+        "req_id": "c-d1",
+        "cmd": "get_accounts",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "unauthorized",
+      "expect_note": "鉴权恒开+缺凭证 → unauthorized（REST 401 同源）"
+    },
+    {
+      "id": "denied-readonly-write",
+      "setup": "auth-readonly",
+      "frame": {
+        "v": 1,
+        "req_id": "c-d2",
+        "cmd": "place_order",
+        "params": {
+          "account": "sim1",
+          "inst": "au2612.SHFE",
+          "direction": "buy",
+          "offset": "open",
+          "order_type": "gfd",
+          "price": 3200.0,
+          "volume": 1
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_msg_contains": "只读",
+      "expect_note": "readonly 凭证触 Trade 命令 → forbidden（REST 403 同源）"
+    },
+    {
+      "id": "denied-readonly-get-tokens",
+      "setup": "auth-readonly",
+      "frame": {
+        "v": 1,
+        "req_id": "c-d3",
+        "cmd": "get_tokens",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_note": "get_tokens 收紧为 Admin 级"
+    },
+    {
+      "id": "token-create",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t1",
+        "cmd": "token_create",
+        "params": {
+          "id": "fixture-tok",
+          "name": "契约测试",
+          "permission": "trade"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "id",
+        "name",
+        "permission",
+        "created_ms"
+      ],
+      "expect_note": "token_create{id,name?,permission?,token?}：应答不回明文（唯一明文出声面 token_secret_get）"
+    },
+    {
+      "id": "token-create-legacy-strategy-id",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t2",
+        "cmd": "token_create",
+        "params": {
+          "id": "fixture-bad",
+          "strategy_id": "ma-cross"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "strategy_id",
+      "expect_note": "token_create 删除 strategy_id（未知键 fail-closed）"
+    },
+    {
+      "id": "token-list",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t3",
+        "cmd": "get_tokens",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "tokens",
+        "count"
+      ],
+      "expect_note": "列表行形状含 id/name/permission/last_used_ms/reserved/protected；零哈希零明文"
+    },
+    {
+      "id": "token-secret-get",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t4",
+        "cmd": "token_secret_get",
+        "params": {
+          "id": "fixture-tok"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "id",
+        "token"
+      ],
+      "expect_note": "token_secret_get{id}：唯一明文出声面（admin 级，DPAPI 备份与活动行哈希对拍）"
+    },
+    {
+      "id": "token-secret-get-reserved-admin",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t5",
+        "cmd": "token_secret_get",
+        "params": {
+          "id": "admin"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_note": "admin 保留行不可查看/不可命中（哨兵无备份）"
+    },
+    {
+      "id": "token-update",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t6",
+        "cmd": "token_update",
+        "params": {
+          "id": "fixture-tok",
+          "name": "改名",
+          "permission": "readonly"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "id",
+        "name",
+        "permission",
+        "updated_ms"
+      ],
+      "expect_note": "token_update 新增：改 name/permission/轮换 token；id 不可改"
+    },
+    {
+      "id": "token-revoke-protected-default",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t7",
+        "cmd": "token_revoke",
+        "params": {
+          "id": "default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_note": "default 保护行不可删除"
+    },
+    {
+      "id": "token-revoke",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t8",
+        "cmd": "token_revoke",
+        "params": {
+          "id": "fixture-tok"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "revoked"
+      ],
+      "expect_note": "token_revoke{id}：撤销留墓碑，id 永不复用"
+    },
+    {
+      "id": "token-delete",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t9",
+        "cmd": "token_delete",
+        "params": {
+          "id": "fixture-tok"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "deleted"
+      ],
+      "expect_note": "token_delete{id}：物理删除整行不留墓碑；未进入下单流程的 id 可复用（W-10 已占用 id 永久不可复用）"
+    },
+    {
+      "id": "token-create-occupied-id-rejected",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t9b",
+        "cmd": "token_create",
+        "params": {
+          "id": "contract-ma",
+          "permission": "trade"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "占用",
+      "expect_note": "W-10：已用于下单的 token id 占用后不可复用（create 按重复 id 拒绝）"
+    },
+    {
+      "id": "token-delete-protected-default",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-t10",
+        "cmd": "token_delete",
+        "params": {
+          "id": "default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_note": "default 保护行不可删除"
+    },
+    {
+      "id": "get-channel-caps-ok",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-1",
+        "cmd": "get_channel_caps",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "channels"
+      ],
+      "expect_note": "S4 能力发现：缺省列全部 market_data 网关，行形状 {id, channel, type, connected, domains, commands, ops, ...}（旧两段 gateway 键已删，对外唯一三段 id）"
+    },
+    {
+      "id": "get-channel-caps-unknown-ref",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-2",
+        "cmd": "get_channel_caps",
+        "params": {
+          "channel": "md:no-such:channel"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "通道不存在",
+      "expect_note": "未知通道引用（三段）拒 malformed 通道不存在"
+    },
+    {
+      "id": "get-security-list-unsupported",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-3",
+        "cmd": "get_security_list",
+        "params": {
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "supported_ops",
+        "unsupported_ops",
+        "doc_ref",
+        "market",
+        "kind",
+        "limit",
+        "offset"
+      ],
+      "expect_note": "W3b：显式 channel=md:ctp:default（无证券宇宙能力）→ unsupported，suggestion 指向 get_channel_caps；details 带请求参数回显与 supported_ops/doc_ref"
+    },
+    {
+      "id": "get-security-list-bad-kind",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-4",
+        "cmd": "get_security_list",
+        "params": {
+          "kind": "bond"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "kind 非法",
+      "expect_note": "kind 词表外（stock/index/fund）拒 malformed，先于能力检查"
+    },
+    {
+      "id": "get-finance-unsupported",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-5",
+        "cmd": "get_finance",
+        "params": {
+          "symbol": "600519.SH",
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "supported_ops",
+        "doc_ref",
+        "symbol"
+      ],
+      "expect_note": "W3b：显式 channel=md:ctp:default（无财务能力）→ unsupported（ErrorCode::Unsupported additive）；details 回显 symbol"
+    },
+    {
+      "id": "get-xdxr-unsupported",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-6",
+        "cmd": "get_xdxr",
+        "params": {
+          "symbol": "600519.SH",
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "supported_ops",
+        "doc_ref",
+        "symbol"
+      ],
+      "expect_note": "W3b：显式 channel=md:ctp:default（无除权除息能力）→ unsupported；details 回显 symbol"
+    },
+    {
+      "id": "get-f10-missing-symbol",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-7",
+        "cmd": "get_f10",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "缺少 symbol 参数",
+      "expect_note": "symbol 必填"
+    },
+    {
+      "id": "get-f10-unsupported",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-8",
+        "cmd": "get_f10",
+        "params": {
+          "symbol": "600519.SH",
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "supported_ops",
+        "doc_ref",
+        "symbol",
+        "section"
+      ],
+      "expect_note": "W3b：显式 channel=md:ctp:default（无公司资料能力）→ unsupported；details 回显 symbol/section"
+    },
+    {
+      "id": "get-bars-empty",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-9",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "empty",
+      "expect_msg_contains": "无 bar",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "symbol",
+        "period",
+        "begin_date",
+        "end_date",
+        "reason"
+      ],
+      "expect_note": "W-5：get_bars 历史零行改 empty（§6），不再 ok 空页 + meta.note；账户域零行仍正常空表"
+    },
+    {
+      "id": "get-bars-bad-symbol",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-10",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "symbol 非法",
+      "expect_note": "非 canonical 符号拒 malformed"
+    },
+    {
+      "id": "get-bars-bad-period",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-11",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "W1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "period 非法",
+      "expect_note": "period 词表外拒 malformed"
+    },
+    {
+      "id": "get-bars-begin-after-end",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-12",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "D1",
+          "begin_date": 1800000000000,
+          "end_date": 1700000000000,
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "begin_date 不能晚于 end_date",
+      "expect_note": "时间窗倒挂拒 malformed"
+    },
+    {
+      "id": "get-bars-source-retired",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-13",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "D1",
+          "source": "auto",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "source 非法",
+      "expect_note": "W-5 显式 auto 被拒：get_bars 不再接受 source（按显式 channel 选实例），malformed 点名 source"
+    },
+    {
+      "id": "get-bars-missing-channel",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-s4-14",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "D1"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "get_bars 必须显式指定 channel",
+      "expect_note": "W3b：get_bars 缺 channel → malformed（details 带候选三段清单），不填默认通道"
+    },
+    {
+      "id": "md-subscribe-stock-missing-channel",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-1",
+        "cmd": "md_subscribe",
+        "params": {
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_subscribe 必须显式指定 channel",
+      "expect_msg_contains_all": [
+        "md:ctp:default"
+      ],
+      "expect_note": "W3b：所有资产 channel 恒必填，缺 channel → malformed（details 带候选三段清单）"
+    },
+    {
+      "id": "md-subscribe-stock-null-channel",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-2",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": null,
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_subscribe 必须显式指定 channel",
+      "expect_note": "W3b：channel:null 与缺失同口径"
+    },
+    {
+      "id": "md-subscribe-stock-empty-channel",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-3",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "",
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_subscribe 必须显式指定 channel",
+      "expect_note": "W3b：channel 空串经 canonical_channel_arg 归一为 None，与缺失同口径"
+    },
+    {
+      "id": "md-subscribe-mixed-no-channel",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-4",
+        "cmd": "md_subscribe",
+        "params": {
+          "symbols": [
+            "600519.SH",
+            "au2612.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_subscribe 必须显式指定 channel",
+      "expect_note": "W3b：混合包无 channel → 整单拒（所有资产同口径，不静默拆两路）"
+    },
+    {
+      "id": "md-subscribe-stock-full-form",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-5",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "md:stock-local1:default",
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "added",
+        "expanded_symbols",
+        "derived_legs",
+        "channels"
+      ],
+      "expect_note": "W-4：显式三段 gateway id md:stock-local1:default → 懒连接 ensure_md_connected 后落 L1 行；应答 channels[].gateway_id 三段"
+    },
+    {
+      "id": "md-subscribe-legacy-refs-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-legacy",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "default",
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "通道不存在",
+      "expect_note": "W-4：裸 label default / 旧两段 / 旧别名一律拒（对外唯一三段 gateway id，零隐式路由/零歧义兜底）"
+    },
+    {
+      "id": "md-subscribe-unknown-channel",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-7",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "md:stock-local1:nope",
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "通道不存在",
+      "expect_note": "三段未命中 → 通道不存在（malformed）"
+    },
+    {
+      "id": "md-subscribe-futures-no-channel-regression",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-8",
+        "cmd": "md_subscribe",
+        "params": {
+          "symbols": [
+            "au2612.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "md_subscribe 必须显式指定 channel",
+      "expect_note": "W3b：期货缺 channel 不再偏好路由，同回 malformed（全资产 channel 恒必填）"
+    },
+    {
+      "id": "md-subscribe-legacy-alias-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-sub-alias",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "ctp-default",
+          "symbols": [
+            "rb2705.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_note": "W-4：旧别名 ctp-default 不再解析，与裸 label/两段同口径拒 malformed",
+      "expect_code": "malformed",
+      "expect_msg_contains": "通道不存在"
+    },
+    {
+      "id": "md-unsubscribe-bare-default-rejected",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-10",
+        "cmd": "md_unsubscribe",
+        "params": {
+          "channel": "default",
+          "symbols": [
+            "600519.SH"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "通道不存在",
+      "expect_note": "W-4：退订 channel 恒必填且仅认三段；裸 label default 拒 malformed 通道不存在"
+    },
+    {
+      "id": "get-channel-caps-full-form",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-e3-11",
+        "cmd": "get_channel_caps",
+        "params": {
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "channels"
+      ],
+      "expect_note": "能力发现按 gateway id 全形指名单通道（无参列举全部见 get-channel-caps-ok，不套默认 channel）"
+    },
+    {
+      "id": "get-bars-unsupported-ctp",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-ev-1",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "600519.SH",
+          "period": "D1",
+          "channel": "md:ctp:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "supported_ops",
+        "unsupported_ops",
+        "doc_ref",
+        "symbol",
+        "period"
+      ],
+      "expect_note": "三类空②：通道无 get_bars 能力 → Unsupported + details 回显 symbol/period 与 supported_ops/doc_ref"
+    },
+    {
+      "id": "get-detail-unsupported-kind",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-ev-2",
+        "cmd": "get_detail",
+        "params": {
+          "channel": "md:qmt:default",
+          "kind": "minute",
+          "symbol": "600519.SH"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unsupported",
+      "expect_msg_contains": "[unsupported]",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "kind",
+        "symbol",
+        "supported_kinds",
+        "supported_ops",
+        "doc_ref"
+      ],
+      "expect_note": "三类空②：get_detail 非 tick kind → Unsupported + supported_kinds=[tick] 与请求参数回显"
+    },
+    {
+      "id": "get-snapshots-empty-no-data",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-ev-3",
+        "cmd": "get_snapshots",
+        "params": {
+          "channel": "md:ctp:default",
+          "symbols": [
+            "au2612.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "empty",
+      "expect_msg_contains": "快照全缺席",
+      "expect_details_keys": [
+        "channel",
+        "op",
+        "symbols",
+        "missing_symbols",
+        "reason"
+      ],
+      "expect_note": "三类空①：显式三段已连接通道有能力但上游无行情数据 → Empty + details 回显 symbols/missing_symbols 与 reason=no_data"
+    },
+    {
+      "id": "get-orders-empty-today",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-ev-4",
+        "cmd": "get_orders",
+        "params": {
+          "account": "no-such-account"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "orders",
+        "count",
+        "note"
+      ],
+      "expect_data_note_contains": "无委托",
+      "expect_note": "三类空③：合法零行列表（当日无委托）保留空数组 + 显式 note 注记，不冒充成功空页"
+    },
+    {
+      "id": "get-trades-empty-today",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-ev-5",
+        "cmd": "get_trades",
+        "params": {
+          "account": "no-such-account"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "trades",
+        "count",
+        "note"
+      ],
+      "expect_data_note_contains": "无成交",
+      "expect_note": "三类空③：合法零行列表（当日无成交）保留空数组 + 显式 note 注记"
+    },
+    {
+      "id": "discover-channels-readonly",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-disc-ro",
+        "cmd": "discover_channels",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "count",
+        "channels",
+        "accounts",
+        "permissions"
+      ],
+      "expect_note": "发现面三档可见（readonly）：accounts 恒空表，permissions.visible_scopes=[\"market_data\"]；GET /api/v1/discover 同数据源"
+    },
+    {
+      "id": "discover-channels-trade",
+      "setup": "hello",
+      "frame": {
+        "v": 1,
+        "req_id": "c-disc-trade",
+        "cmd": "discover_channels",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "count",
+        "channels",
+        "accounts",
+        "permissions"
+      ],
+      "expect_note": "发现面三档可见（trade）：accounts 仅启用账户，permissions.visible_scopes 含 accounts/trading"
+    },
+    {
+      "id": "discover-channels-admin",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-disc-admin",
+        "cmd": "discover_channels",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "count",
+        "channels",
+        "accounts",
+        "permissions"
+      ],
+      "expect_note": "发现面三档可见（admin）：accounts 全量含停用账户，permissions.visible_scopes 含 admin"
+    }
+  ]
+}

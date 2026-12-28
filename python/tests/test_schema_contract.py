@@ -43,12 +43,19 @@ def test_place_order_request_matches_schemas() -> None:
             "order_type": "gfd",
             "price": 3200.0,
             "volume": 1,
+            "sync_ticket": "session:0:example",
             "client_order_id": "ma-cross/20261214/0001",
         },
     )
     frame = json.loads(req.to_json())
     jsonschema.validate(frame, load_schema("envelope.req.json"))
     jsonschema.validate(frame["params"], load_schema("place_order.params.json"))
+    frame["params"]["sync_ticket"] = {"ticket_id": "session:0:example"}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(frame["params"], load_schema("place_order.params.json"))
+    del frame["params"]["sync_ticket"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(frame["params"], load_schema("place_order.params.json"))
 
 
 def test_place_order_receipt_matches_rsp_schema() -> None:
@@ -98,6 +105,9 @@ def test_schemas_dir_complete() -> None:
         "subscribe.params.json",
         "place_order.params.json",
         "place_order.rsp.json",
+        "sync_init.params.json",
+        "sync_confirm.params.json",
+        "sync_confirm.rsp.json",
         "order.json",
     }
     actual = {p.name for p in SCHEMA_DIR.glob("*.json")}
