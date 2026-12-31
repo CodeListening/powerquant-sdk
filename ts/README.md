@@ -5,6 +5,8 @@ PowerQuant 策略 SDK（TypeScript）。**REST-first 命令面 + WS 事件流**�
 > **W-7 BREAKING**：删公开 `request`/`restGet`/`restCmd`、token 六方法与 `getStrategies`；`syncInit`/`syncConfirm` 内部化；账户域读/撤/按号查必填 `account`（`cancelOrder(account, orderId)`、`getOrder(account, orderId)`）；`getSecurityList` 改名 `getInstruments`；`discover()` 走 `GET /api/v1/discover` 严格校验（残缺抛 `ProtocolError`）。
 >
 > **公开面为平铺方法**（`connect()` / `discover()` / `getBars()` / `ensureMdSubscribed()` / `placeOrder()` / `cancelOrder(account, orderId)` 等）；桌面规格 §9 示例中的 `pq.market` / `pq.trading` 嵌套门面**非当前承诺**（未实现）。
+>
+> **R10（additive，0.5.0 开发段）**：新增 `getMdPermissionPolicy()`（严格空 params，13 键 `MdPermissionPolicyView`，`parseMdPermissionPolicyView` 严格校验：`policy` 非 `null`、`pending` 可空或同形、`source` 仅 `server`/`cache`/`default`、容忍 `qps_burst` 与未知扩展；缺键/错型抛 `ProtocolError`；`policy_unavailable` 经 `CommandError.details` 透传，不映射 `UnsupportedFeatureError`；查询本身不设 `md:api` 门，`scope_denied` 由行情命令触发）。新增 `SubscriptionLimitError`（`code="subscription_limit"`，容量上限非时间限流，属性 `limitType`/`limit`/`usedSymbols`/`requestedNewSymbols`/`policyVersion`，不自动重放）。`GateDeniedError` 新增 `reason`；REST 401/403、WS 握手不可读经 REST `GET /api/v1/status` 探活、WS `1008 need_login` 均归类 `GateDeniedError` 并停止自动重连（`lastGateError` 可读；浏览器拿不到握手状态，探活回 401/403 才归闸——**不宣称识别所有握手失败**，探活失败/非闸门按普通断线退避；被拒命令不自动重放；403 `scope_denied` 不循环扫码）。手动 `subscribe()` 被拒保留原已确认 `topics`/`filter`/`channel`，重连只重发已确认集合；`connect()` 空 topics 只发 `hello` 不发空 `subscribe`（对齐 Python）。`getBars` 只返回 final（桌面默认 `include_forming=false`，SDK 不暴露该参数）。旧客户端遇新错误码仍以 `CommandError` 失败并忽略新增键；旧桌面端缺策略命令回 `malformed`「未知命令」原样透传（与 Python 同断言）、信封 `v` 非 1 拒绝且不重发、空授权 `discover()` 原样保留。
 
 > **0.4.0 BREAKING**：交易/账户 topic 去 asset 前缀——`order:<symbol>` / `trade:<symbol>` /
 > `position:<account>` / `account:<account>`（通配 `order:*` / `trade:*` / `position:*` /
@@ -113,12 +115,17 @@ const client = new PQClient({ baseUrl, token: "<token>", session: "s/i-1",
 | `get_accounts` / `get_funds` / `get_positions` / `get_orders` / `get_trades` | `getAccounts` / `getFunds` / `getPositions` / `getOrders` / `getTrades` | 首个位置参数均必填非空 `account`（本地拒空白且零网络）；返回 canonical `AccountView`/`PositionRow`/`Order`/`Trade` 行数组 |
 | `get_bars(symbol, period?, { channel, limit?, beginDate?, endDate? })` / `get_snapshots(symbols, { channel })` | 同名驼峰 | 显式实例 `channel` 必填三段 gateway id；旧 `kline()`/`quote()` 与 `source` 参数已删；`getBars` 零历史行返回服务端 `empty`（`CommandError`），最新 final bar 取同实例 `limit:1` 尾行；`limit`/`beginDate`/`endDate` 本地校验同前 |
 | `get_detail(symbol, kind="tick", *, channel=None, begin_ts=None, end_ts=None, limit=None)` | `getDetail(symbol, kind?, { channel?, beginTs?, endTs?, limit? })` | 明细历史（QTICK 先行 `kind="tick"`）；`channel` 恒必填三段 gateway id；原样透传 `ticks`/`decoded`；非 tick → `UnsupportedFeatureError`（`details.supported_kinds`）、无数据 `CommandError(code="empty")`、未连接 `unreachable` 按既有错误透传 |
+
 | `discover()` | `discover()` | 唯一公开发现入口 `GET /api/v1/discover`：`DiscoverResult`（`count/channels/accounts/permissions` 必填键严格校验）；三档可见性服务端裁剪、合法空表原样保留；缺键/错型抛本地 `ProtocolError`（仅 wire `code="unsupported"` 抛 `UnsupportedFeatureError`） |
+
+> 服务端契约同步（MD-S1）：对外通道 ID 统一规范短三段（`md:stock1..4:default` / `md:ctp:default` / `md:pq:default`，见 `get_md_channels`、`get_md_status`、`get_channel_caps`、`discover`、`get_bars` `meta.remote` 与 `details.channel`）；业务 `channel` 入参兼容短三段/旧长三段/内部两段。能力词表统一复数 `get_snapshots`（无单数 `get_snapshot`），`commands` 由 `ops` 单一映射派生，`details.op` 为真实命令名、`details.doc_ref` 锚点为文档真实词条键；服务端错误 message 为纯文案，`CommandError.message` 不带重复 `[unsupported]`/`[unavailable]` 前缀（`[need_login]`/`[scope_denied]` 保留）。SDK 忠实直透、DTO 校验只查必填键并忽略 additive。
 | `get_position_details` / `get_account_instruments` | `getPositionDetails` / `getAccountInstruments` | 均 `(account, ...)` 必填；`getAccountInstruments(account, channel)` 去 `"ctp"` 默认且直接返回 `instruments` 行数组 |
 | `add_event_handler` 等 | `addEventHandler` 等 | 回调异常兜底 |
 | `Strategy.run/start_in_task/stop` | `Strategy.run/startInTask/stop` | `startInTask` 返回 `Promise<void>`（JS 无 Task 对象）；类属性 `session` / `filter`；Strategy 只调其 `client`，不转发下单/重试 |
 | `on_start/on_stop/on_tick/on_bar/on_order/on_trade/on_position/on_account/on_resync/on_consistency` | `onStart/onStop/onTick/onBar/onOrder/onTrade/onPosition/onAccount/onResync/onConsistency` | 缺省 no-op，可同步或 async |
-| `PlaceOrderError` / `UnknownOutcome` / `InconsistentStateError` / `GateDenied` / `UnsupportedFeature` | `PlaceOrderError` / `UnknownOutcomeError` / `InconsistentStateError` / `GateDeniedError` / `UnsupportedFeatureError` | 通用命令错误 `CommandError`（统一 payload 字段 `code/details/suggestion`）；基类 `PQError`；`ChannelRequiredError` 两端均直接继承 `PQError`；`GateDeniedError` 继承 `CommandError`；`inconsistent` 映射 `SyncInconsistentError` / `PlaceOrderInconsistentError`（带 `details` 与 `resyncHint`，后者仅继承 `PlaceOrderError`） |
+| `PlaceOrderError` / `UnknownOutcome` / `InconsistentStateError` / `GateDenied` / `SubscriptionLimitError` / `UnsupportedFeature` | `PlaceOrderError` / `UnknownOutcomeError` / `InconsistentStateError` / `GateDeniedError` / `SubscriptionLimitError` / `UnsupportedFeatureError` | 通用命令错误 `CommandError`（统一 payload 字段 `code/details/suggestion`）；基类 `PQError`；`ChannelRequiredError` 两端均直接继承 `PQError`；`GateDeniedError` 继承 `CommandError` 并保留 `reason`（`need_login`/`scope_denied`）；`SubscriptionLimitError` 继承 `CommandError`（订阅容量上限）；`inconsistent` 映射 `SyncInconsistentError` / `PlaceOrderInconsistentError`（带 `details` 与 `resyncHint`，后者仅继承 `PlaceOrderError`） |
+
+> **查询易用性提醒**：`getBars` / `getDetail` 等零数据抛 `CommandError(code="empty")`（`e.code === "empty"`，不返回空 `bars` 数组），不支持抛 `UnsupportedFeatureError`（继承自 `CommandError`，`code="unsupported"`）；只 `catch` `UnsupportedFeatureError` 会漏掉 `empty`，建议按 `CommandError` + `err.code` 分支。`beginDate` / `endDate` 只收非负 epoch 毫秒整数（如 `1796083200000` = 2026-12-01 00:00:00 UTC 至 `1798502400000` = 2026-12-29 00:00:00 UTC），传非整数抛 `PQError`，不解析 ISO 日期字符串。
 
 ## 鉴权与策略归因
 
@@ -158,3 +165,21 @@ const client = new PQClient({ baseUrl, token: "<token>", session: "s/i-1",
 - `../docs/troubleshooting.md` — 常见错误码与排查；
 - `../docs/versioning.md` — 版本与兼容政策；
 - `../docs/contract.md` — 交易契约（人类可读稿）。
+
+## 多源行情与只读监控
+
+`await client.watchMarket(["fut.tick:*"], onEvent, "md:ctp:default")` 返回独立的 `MarketWatch`。
+每次调用使用单独的 WS 会话并沿用父客户端凭证，断线后按本路序号恢复。可读取
+`channel`、`connected`、`lastSeq`、`gapCount` 与 `closed`。无法补发时增加缺口计数并输出警告，
+此时需要按来源重新拉取数据。`await watch.close()` 只关闭这一路，
+`await client.close()` 关闭全部。`await client.getTraderStatus()` 与 `await client.getRiskStatus()`
+查询网关和风控状态。
+
+`discover()` 返回的账户可含 `account_id`、`status` 与 `trading_rules`。若有规则，
+使用 `order_types`、`offset_required`、`quantity_unit` 与 `simulation` 了解交易限制。
+缺少规则时应显示未知，不要假设该账户是模拟账户。`connected` 仅反映 SDK 与桌面端的会话连通性。
+只读凭证和通配主题不会自动让上游订阅新合约，使用前需确认合约已由操作员订阅。
+
+只读监控（快照 + 带序号变化）由现有平铺方法组合：`getAccounts`/`getPositions`/`getOrders` 与
+`getTraderStatus()`/`getRiskStatus()` 取快照，再以带 `filter.account` 的 `connect`/`subscribe` 接收带
+`seq` 的增量；无法补发的缺口按既有 `gap.advice` 走 `resync(account)` 重取快照。

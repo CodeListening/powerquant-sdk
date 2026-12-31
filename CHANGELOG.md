@@ -5,6 +5,25 @@
 - Python SDK：[`python/CHANGELOG.md`](python/CHANGELOG.md)
 - TypeScript SDK：[`ts/CHANGELOG.md`](ts/CHANGELOG.md)
 
+### 契约测试与行为缺口修复（R13，0.5.0 开发段内，信封仍 v1）
+
+- **共享契约向量消费测试**：Python `python/tests/test_fixture_contract.py` 与 TS `ts/tests/fixture_contract.test.ts` 共读 `fixtures/contract/strategy-api-cases.json`（101 例：data/error 互斥、键集合与精确值、类型、禁键、`req_id`/`cmd`、`transport` 归类、HTTP 状态映射）与 14 条错误 details 样本（经 SDK 真实入站解析与错误映射原样消费），含 4 个负断言红测（删键 / 加禁键 / 换 `op` / 篡改 HTTP 状态）。
+- **策略 DTO 收紧**：双端 `MdPermissionPolicyView` 校验 `policy` 不得为 `null`、`pending` 可空或同形 5 键、`source` 仅 `server`/`cache`/`default`（TS 新增 `MD_POLICY_SOURCES`）；`policy` 容忍旧 `qps_burst` 与未知扩展并原样保留；`MdPermissionSummary` 6 键摘要单独校验。
+- **手动订阅拒绝后不丢原集合**：双端 `subscribe()` 请求成功后才写入已确认 `topics`/`filter`/`channel`；被拒（如 `subscription_limit`）保留原集合与 `consistent` 态，断线重连只重发已确认集合（被拒集合累计只发送一次）。
+- **TS `connect()` 空 `topics`**：对齐 Python，只发 `hello` 建 WS、不发空 `subscribe`。
+- **握手 401/403 优先**：Python 已知 WS 握手 401/403 时即使 REST `GET /api/v1/status` 探活失败/超时也抛 `GateDenied` 并停止重连（探活只补信息，不遮蔽已知拒绝；兼容 websockets 13 `InvalidStatusCode.status_code` 与新版 `InvalidStatus`）。TS 浏览器拿不到握手状态，只在探活 401/403 时归闸（不宣称识别所有握手失败）。
+- **旧桌面端兼容测试**：双端补 `get_bars` 长通道 id（`md:stock-local1:default`）+ 嵌套 `remote_error` + 未知 `meta` 键透传 + 同桶 final + 三态分支；新 SDK→旧桌面端四格（旧 meta 不伪造缺失键 / 缺策略命令 `malformed` 原样透传且不重发 / 未知错误码兜底通用 `CommandError` / 信封 `v=2` 拒绝且不重发 / 空授权 `discover()` 原样保留）；TS 补齐与 Python 同等的旧桌面 malformed 原样透传断言。**真实旧版本包未实跑，跨版本兼容标注「未确认」**（见 `docs/versioning.md`）。
+- **文案与真实行情 `scope_denied`**：修正文档/注释中「`get_md_permission_policy` 查询本身要求 `md:api`」的误述（桌面端该查询不设 `md:api` 门）；单元测试改用真实行情命令（`md_subscribe`/`ensure_md_subscribed`/`get_bars`）覆盖 `forbidden + scope_denied` 对象、`GateDenied`/`CommandError` 继承与 `except` 顺序。
+
+### 行情权限策略与登录门（R10，同步桌面端契约，additive）
+
+- **新增权限策略查询**：双包新增 `get_md_permission_policy()` / `getMdPermissionPolicy()`（严格空 `params`；成功应答 13 键，新增 DTO `MdPermissionPolicy`（5 键）/ `MdPermissionPolicyView`（13 键）/ `MdPermissionSummary`（6 键摘要）；缺键或错型抛 `ProtocolError` 不静默补 0；无可用策略回 `unreachable`，`details={scope:"market_data",reason:"policy_unavailable",op:"get_md_permission_policy"}` 由 `CommandError.details` 原样透传，不映射 `UnsupportedFeature`；旧桌面端回 `malformed`「未知命令」原样透传）。
+- **新增错误码 `subscription_limit`**：Python / TS `SubscriptionLimitError`（`CommandError` 子类，附 `limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version`（TS 驼峰）属性；容量上限非时间限流，无 `retry_after`/`kind`）；`docs/strategy-api/schema/envelope.rsp.json` 与协议词表同步追加（17 码）。
+- **身份/权限闸与登录门**：`GateDenied` / `GateDeniedError` 新增 `reason`（取 `details.reason`，如 `need_login` / `scope_denied`），`details`/`suggestion` 原样保留；REST 401/403、WS 握手 401、WS 关闭码 `1008`（含 `need_login`）统一归类 `GateDenied` 并停止自动重连；握手不可读时先 `GET /api/v1/status` 探活（401/403 → `GateDenied`，不可达才退避重连）；被拒命令（含 `subscription_limit` / 订阅被拒）不自动重放；403 `scope_denied` 不循环扫码。
+- **WS 1008 在途请求立即失败**：Python 收到 1008 时以 `GateDenied` 立刻失败在途 `hello`/`subscribe`（不再等请求超时误判普通断线）；TS 同步归类。
+- **历史只取 final 与通道名兼容**：`get_bars` / `getBars` 不暴露 `include_forming`（桌面默认 `false`，只返回 final）；`meta` 的 `loading`/`partial`/`remote_error`/`note` 等 additive 键原样透传；旧长通道名输入兼容、输出规范短三段（客户端不做名称归一）。
+- **契约镜像与测试**：`docs/strategy-api/{openapi,asyncapi}.yaml`、`README.md`、11 份 `schema/*.json` 与 `fixtures/contract/strategy-api-cases.json` 与桌面端逐字节同步（对拍 `matched 14 contract files`）；Python 与 TS 补权限策略/错误类/登录门/1008/探活/不重放/通道与 `include_forming` 双端测试，mock 支持 1008、subscribe 拒绝与 401/403 details。版本号仍为 `0.5.0`（标签不动）。
+
 ### 历史归属收敛（W-10，破坏性变更，服务端主导）
 
 - 服务端拒收旧形订单 `source`（`strategy:<id>@<hash8>`）：解析/装载/提交入口一律 malformed/fail-closed，存量历史须先经离线迁移 `ops/w10_migrate.py`（只读预检 + 强证据映射 + 最小写集原子替换）；SDK 永不生成旧形 `source`，调用代码无需改动。

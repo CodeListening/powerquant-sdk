@@ -18,6 +18,12 @@ SDK 与桌面端目前均免费使用。如有商业支持需求，请通过仓�
 
 身份由 token id 承载：订单 `source = strategy:<token-id>`，归因只认 token。多 token 可并存、按 id 独立撤销、互不踢线。详见 [`quickstart.md`](quickstart.md)「创建 API 凭证」与桌面端 API 服务页。
 
+## 桌面登录门（默认锁）与 `subscription_limit` 是什么？
+
+- **登录门（默认锁）**：桌面端默认要求平台登录，未登录时除七项白名单外命令回 `unauthorized [need_login]`（行情读面 details 另带 `scope:"market_data"`），WS 以 `1008 need_login` 断开；SDK 将 401/403/1008 归类为 `GateDenied`（保留 `reason`）并停止自动重连，不循环扫码、不自动重放；重启桌面端不恢复登录，须重新授权。403 `scope_denied` 属权限域问题。
+- **`subscription_limit`**：订阅符号**容量**上限，不是时间限流（无 `retry_after*`）。SDK 抛 `SubscriptionLimitError`（`limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version` 属性），不自动重放；先退订释放名额或调整上限后显式重试。时间维度的限流仍是 `rate_limited`（带 `retry_after_ms`）。
+- **权限策略与用量**：`get_md_permission_policy()` / `getMdPermissionPolicy()` 查询（严格空 params，13 键：`policy` 非 `null`、`pending` 可空或同形、`source` 仅 `server`/`cache`/`default`、容忍 `qps_burst` 与未知扩展；缺键/错型抛 `ProtocolError`；无可用策略回 `unreachable` + `details.reason="policy_unavailable"`；查询本身不设 `md:api` 门，`scope_denied` 由行情命令触发）。
+
 ## 能否远程连接桌面端？
 
 默认**仅本机**（`127.0.0.1`，鉴权恒开）。服务端显式关闭 `api.loopback_only` 后允许局域网/远程/公网直连——**鉴权恒开是唯一门槛**（无/坏凭证 401、权限不足 403），但没有传输加密时凭证在链路上明文传输：

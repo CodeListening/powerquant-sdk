@@ -18,12 +18,12 @@
       "properties": {
         "code": {
           "type": "string",
-          "enum": ["unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist", "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid", "trading_session_offline", "unauthorized", "forbidden", "unsupported", "inconsistent"],
+          "enum": ["unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist", "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid", "trading_session_offline", "unauthorized", "forbidden", "unsupported", "inconsistent", "subscription_limit"],
           "description": "错误码词表（additive-only；上游新增码在旧消费方落 unknown 兜底）"
         },
-        "message": { "type": "string", "description": "错误文案。契约 v2.0：以 [ws_command_removed] 起头且 code=malformed = WS 连接上收到非会话命令（命令未分派，请改走 POST /api/v1/cmd）；S4：code=unsupported 时点名通道与能力（股票查询/get_bars 以 [unsupported] 起头）" },
+        "message": { "type": "string", "description": "错误文案。契约 v2.0：以 [ws_command_removed] 起头且 code=malformed = WS 连接上收到非会话命令（命令未分派，请改走 POST /api/v1/cmd）；S4：code=unsupported 时点名通道与能力，message 为纯业务文案，SDK 自行拼 [code] 前缀；保留 [need_login]/[scope_denied] 业务前缀" },
         "suggestion": { "type": "string", "description": "可执行处置建议（无则不带该键，additive 纪律）" },
-        "details": { "type": "object", "description": "按码位异形的自由形状详情（additive；无则不带该键；各码键集合见 docs/strategy-api/README.md 错误码表；§6：empty/unsupported 必带 channel/op/关键参数，empty 带 reason，unsupported 带 supported_ops/doc_ref）" }
+        "details": { "type": "object", "description": "按码位异形的自由形状详情（additive；无则不带该键；泛型 object 无法在 schema 层约束各原因精确键集，须对响应实例按 CODEX §4.3 精确错误矩阵与 docs/strategy-api/README.md「错误 details 逐键」逐键断言：unauthorized 登录门 {reason:need_login[,scope:market_data]}、forbidden scope_denied {reason,scope,channel?,op}、rate_limited limit_type qps/daily/quota_ledger（必带 scope/policy_version/op/kind/channel?/retry_after_ms/retry_after 及 limit 或 day/day_limit/used；quota_ledger 必带 scope、带 reason 无 used）、并发刷新忙（仅 instruments_pq_refresh）{reason:refresh_inflight,op}、subscription_limit {scope,policy_version,limit_type:subscription,limit,used_symbols,requested_new_symbols,channel?,op?}（无 retry_after*/kind）；§6：empty/unsupported 必带 channel/op/关键参数，empty 带 reason，unsupported 带 supported_ops/doc_ref）" }
       }
     }
   }

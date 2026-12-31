@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import json
 import logging
 import re
 
@@ -24,12 +25,20 @@ from powerquant import (
     PlaceReceipt,
     ProtocolError,
     RetryContext,
+    SubscriptionLimitError,
     SyncInconsistentError,
     UnknownOutcome,
     UnsupportedFeature,
 )
 from powerquant.idempotency import ClientOrderIdGenerator
-from powerquant.models import Order, PositionRow, Tick
+from powerquant.models import (
+    MdPermissionPolicy,
+    MdPermissionPolicyView,
+    MdPermissionSummary,
+    Order,
+    PositionRow,
+    Tick,
+)
 from powerquant.strategy import Strategy
 
 from mock_server import (
@@ -2208,7 +2217,7 @@ async def test_s4_new_methods_request_shapes() -> None:
         }
 
         d = await client.get_channel_caps(channel="md:stock-local1:default")
-        assert d["channels"][0]["id"] == "md:stock-local1:default"
+        assert d["channels"][0]["id"] == "md:stock1:default"
         assert d["channels"][0]["gateway"] == "stock-local1:default"
         assert cmd_requests(server, "get_channel_caps")[-1]["body"]["params"] == {
             "channel": "md:stock-local1:default",
@@ -2250,10 +2259,11 @@ async def test_get_detail_wrapper_and_error_passthrough() -> None:
             "ok": False,
             "error": {
                 "code": "unsupported",
-                "message": '[unsupported] 通道 md:qmt:default 不支持 get_detail kind="minute"',
+                "message": '通道 md:stock4:default 不支持 get_detail kind="minute"',
                 "suggestion": "支持的 kind: tick",
                 "details": {
-                    "channel": "md:qmt:default", "op": "get_detail", "kind": "minute",
+                    "channel": "md:stock4:default", "op": "get_detail", "kind": "minute",
+                    "doc_ref": "resources/channel_ops_doc.json#get_detail",
                     "supported_kinds": ["tick"], "symbol": "600519.SH",
                 },
             },
@@ -2264,6 +2274,8 @@ async def test_get_detail_wrapper_and_error_passthrough() -> None:
         assert exc.value.suggestion == "支持的 kind: tick"
         assert exc.value.details["supported_kinds"] == ["tick"]
         assert exc.value.details["kind"] == "minute"
+        assert str(exc.value).count("[unsupported]") == 1
+        assert exc.value.details["doc_ref"].endswith("#get_detail")
 
         # 区间无 tick：Empty + details(reason=no_data) 按普通 CommandError 透传
         server.rest_cmd_script["get_detail"] = [{
@@ -2385,7 +2397,8 @@ async def test_s4_caps_passthrough_and_old_server() -> None:
         with pytest.raises(UnsupportedFeature) as exc:
             await client.get_f10("600519.SH", channel="md:stock-local2:push")
         assert exc.value.code == "unsupported"
-        assert exc.value.message == '[unsupported] 通道 "md:stock-local2:push" 不支持 get_f10'
+        assert exc.value.message == '通道 "md:stock-local2:push" 不支持 get_f10'
+        assert str(exc.value).count("[unsupported]") == 1
         assert isinstance(exc.value, CommandError)
         await client.close()
 
@@ -2415,6 +2428,50 @@ async def test_s4_caps_passthrough_and_old_server() -> None:
         await client.close()
 
 
+async def test_md_s1_short_id_and_vocabulary_passthrough() -> None:
+    """MD-S1：短三段出参、get_snapshots/commands 派生词表、单 [code] 词头、旧入参兼容均原样透传。"""
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        await client.connect([], resync_on_start=False)
+        row = (await client.get_channel_caps())["channels"][0]
+        assert row["id"] == "md:stock1:default"
+        assert "get_snapshots" in row["ops"] and "get_snapshot" not in row["ops"]
+        assert row["commands"] == [
+            "md_subscribe" if op == "subscribe_tick" else
+            "get_security_list" if op == "get_instruments" else op
+            for op in row["ops"]
+        ]
+
+        # 旧两段/旧长三段入参保持兼容（SDK 忠实直发，不做本地相等比较）
+        server.quotes = [{"symbol": "600519.SH", "channel": "md:ctp:default", "ts": 1, "last": 3200.0, "volume": 1}]
+        for ch in ("ctp:default", "md:stock-local1:default"):
+            await client.get_snapshots(["600519.SH"], channel=ch)
+            assert cmd_requests(server, "get_snapshots")[-1]["body"]["params"]["channel"] == ch
+
+        server.rest_cmd_script["get_bars"] = [{"data": {
+            "symbol": "600519.SH", "period": "D1", "bars": [],
+            "meta": {"source": "server", "remote": "md:stock1:default", "gaps": []},
+        }}]
+        bars = await client.get_bars("600519.SH", "D1", channel="md:stock1:default")
+        assert bars["meta"]["remote"] == "md:stock1:default"
+
+        server.rest_cmd_script["get_security_list"] = [{
+            "ok": False,
+            "error": {
+                "code": "unsupported",
+                "message": '通道 "md:stock1:default" 不支持 get_security_list',
+                "details": {
+                    "channel": "md:stock1:default", "op": "get_security_list",
+                    "doc_ref": "resources/channel_ops_doc.json#get_instruments",
+                },
+            },
+        }]
+        with pytest.raises(UnsupportedFeature) as exc:
+            await client.get_instruments(channel="md:stock1:default")
+        assert str(exc.value).count("[unsupported]") == 1
+        assert exc.value.details["doc_ref"].endswith("#get_instruments")
+        await client.close()
+
 
 async def test_discover_wrapper_tiers_and_old_server() -> None:
     """discover：GET /api/v1/discover 严格 DTO、三档裁剪直通；缺必填/错型抛 ProtocolError。"""
@@ -2436,7 +2493,11 @@ async def test_discover_wrapper_tiers_and_old_server() -> None:
         ch_a = make_discover_channel(ops=["get_bars"], ops_count=1)
         acc1 = {
             "id": "td:ctp:set1", "type": "ctp", "label": "set1", "enabled": True,
-            "ops": ["place_order"], "ops_count": 1,
+            "ops": ["place_order"], "ops_count": 1, "account_id": "binding1", "status": "connected",
+            "trading_rules": {
+                "order_types": ["gfd"], "offset_required": True,
+                "quantity_unit": "lot", "simulation": False,
+            },
         }
         acc2 = {
             "id": "td:ctp:set2", "type": "ctp", "label": "set2", "enabled": False,
@@ -2482,6 +2543,7 @@ async def test_discover_wrapper_tiers_and_old_server() -> None:
 
         # 残缺/错型一律 ProtocolError（是 CommandError，不是 UnsupportedFeature）
         bad_payloads = [
+            {**tiers["trade"], "accounts": [{**acc1, "trading_rules": {"simulation": "false"}}]},
             {"count": 0, "channels": [], "accounts": [{"id": "leak-probe"}], "permissions": tiers["readonly"]["permissions"]},
             {"count": 0, "channels": []},  # 缺 accounts/permissions
             {},  # 空对象
@@ -2499,7 +2561,7 @@ async def test_discover_wrapper_tiers_and_old_server() -> None:
 
         # 服务端显式 code="unsupported" 才是 UnsupportedFeature
         server.rest_get_script["/api/v1/discover"] = [
-            {"ok": False, "error": {"code": "unsupported", "message": "[unsupported] 服务端声明不支持"}}
+            {"ok": False, "error": {"code": "unsupported", "message": "服务端声明不支持"}}
         ]
         with pytest.raises(UnsupportedFeature) as eu:
             await client.discover()
@@ -2648,3 +2710,574 @@ async def test_w9_source_self_report_rejected() -> None:
         assert receipt.source == "strategy:test-admin"
         assert "source" not in cmd_requests(server, "place_order")[-1]["body"]["params"]
         await client.close()
+
+
+async def test_watch_market_sessions_are_isolated() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        events = []
+        async def record(ev):
+            events.append(ev.seq)
+
+        with pytest.raises(ValueError):
+            await client.watch_market(["order:*"], record, channel="md:ctp:default")
+        with pytest.raises(ValueError):
+            await client.watch_market(["*"], record, channel="md:ctp:default")
+        for bad_channel in ("ctp:default", "td:ctp:default"):
+            with pytest.raises(ValueError):
+                await client.watch_market(["fut.tick:*"], record, channel=bad_channel)
+        with pytest.raises(ValueError):
+            await client.watch_market([], record, channel="md:ctp:default")
+        assert not server.subscribe_records
+        await client.connect(["order:*"], resync_on_start=False)
+        stock_events = []
+        async def record_stock(ev):
+            stock_events.append(ev.seq)
+
+        stock = await client.watch_market(["stock.tick:*"], record_stock, channel="md:qmt:default")
+        stock_srv = server._conn
+        fut = await client.watch_market(["fut.tick:*"], record, channel="md:ctp:default")
+        records = server.subscribe_records
+        assert len({r.session for r in records}) == 3
+        assert [r.channel for r in records] == [None, stock.channel, fut.channel]
+        # stock 服务端连接定向投递：stock 收到 tick、忽略混入的高 seq order；fut 不受干扰
+        await stock_srv.send(json.dumps({"v": 1, "type": "event", "topic": "stock.tick:x", "ts": 1, "seq": 11, "data": {}}))
+        await stock_srv.send(json.dumps({"v": 1, "type": "event", "topic": "order:x", "ts": 1, "seq": 99, "data": {}}))
+        await wait_until(lambda: stock_events == [11])
+        assert events == [] and stock.last_seq == 11 and fut.last_seq == 0
+        await server.push_event({"v": 1, "type": "event", "topic": "order:x", "ts": 1, "seq": 1, "data": {}})
+        await server.push_event({"v": 1, "type": "event", "topic": "fut.tick:x", "ts": 2, "seq": 2, "data": {}})
+        await wait_until(lambda: events == [2])
+        server.next_gap = {"advice": "full_resync", "server_final_seq": 5}
+        await server.drop_connection()
+        await wait_until(lambda: fut.gap_count == 1)
+        assert records[-1].session == records[2].session and records[-1].last_seq == 2
+        assert fut.last_seq == 5 and stock.last_seq == 11 and client.last_seq == 0
+        assert stock.gap_count == 0 and stock.connected
+        assert not server.rest_requests
+        await fut.close()
+        await fut.close()
+        assert fut.closed and stock.connected and client.consistent
+        assert client.topics == ["order:*"]
+        await client.close()
+        assert stock.closed and not stock.connected
+        with pytest.raises(RuntimeError):
+            await client.watch_market(["fut.tick:*"], record, channel="md:ctp:default")
+
+
+async def test_status_commands_validate_monitoring_shape() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        server.rest_cmd_script["get_trader_status"] = [{"data": {"gateways": []}}, {"data": {}}]
+        server.rest_cmd_script["get_risk_status"] = [{"data": {"kill_latched": False}}, {"data": {"kill_latched": "false"}}]
+        assert await client.get_trader_status() == {"gateways": []}
+        assert await client.get_risk_status() == {"kill_latched": False}
+        with pytest.raises(ProtocolError):
+            await client.get_risk_status()
+        with pytest.raises(ProtocolError):
+            await client.get_trader_status()
+        await client.close()
+
+
+async def test_connect_without_topics_and_close_without_reconnect_warning(caplog) -> None:
+    def reconnect_warnings() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "连接中断" in r.getMessage()]
+
+    async with MockPQServer() as server:
+        c1 = mk_client(server)
+        with pytest.raises(ConnectionError, match="WS 未连接"):
+            await c1.subscribe(["order:*"])
+        assert c1.topics == []
+        await c1.connect(["order:*"], resync_on_start=False)
+        assert c1.connected and len(server.subscribe_records) == 1
+        with caplog.at_level(logging.WARNING, logger="powerquant"):
+            caplog.clear()
+            await c1.close()
+            assert reconnect_warnings() == []
+
+        c2 = mk_client(server)
+        with caplog.at_level(logging.WARNING, logger="powerquant"):
+            await c2.connect()
+            assert c2.connected and c2._reader is not None and not c2._reader.done()
+            assert len(server.subscribe_records) == 1  # 未发送空 topics subscribe
+            # 无订阅时 REST 查询可用
+            server.rest_cmd_script["get_trader_status"] = [{"data": {"gateways": []}}]
+            assert await c2.get_trader_status() == {"gateways": []}
+            # 空订阅状态下断线仍由监督循环重连，且重连也不发空 subscribe
+            n_hello = len(server.hello_seen)
+            await server.drop_connection()
+            await wait_until(lambda: len(server.hello_seen) > n_hello and c2.connected)
+            assert c2._running and len(server.subscribe_records) == 1
+            # 随后 subscribe 可用，监督循环未被杀死
+            await c2.subscribe(["order:*"])
+            assert len(server.subscribe_records) == 2 and c2.topics == ["order:*"]
+            caplog.clear()
+            await c2.close()
+            assert reconnect_warnings() == [] and not c2._running
+
+        c3 = mk_client(server)
+        n_sub = len(server.subscribe_records)
+        await c3.connect([], resync_on_start=False)
+        assert c3.connected and len(server.subscribe_records) == n_sub
+        with caplog.at_level(logging.WARNING, logger="powerquant"):
+            caplog.clear()
+            await c3.close()
+            assert reconnect_warnings() == []
+
+# ------------------------------------------------------------ R10 行情权限 / 登录门 / 订阅上限
+
+
+def _policy_view(**over):
+    view = {
+        "policy": {
+            "policy_version": 3,
+            "qps_per_sec": 20,
+            "daily_limit": 50000,
+            "subscription_symbol_limit": 50,
+            "effective_at_ms": 1765500000000,
+        },
+        "pending": None,
+        "source": "server",
+        "policy_version": 3,
+        "qps_per_sec": 20,
+        "day": "20261229",
+        "day_used": 120,
+        "day_limit": 50000,
+        "subscription_symbol_limit": 50,
+        "used_symbols": 12,
+        "last_fetch_ms": 1765500009000,
+        "last_fetch_ok": True,
+        "last_reject_reason": None,
+    }
+    view.update(over)
+    return view
+
+
+async def test_r10_get_md_permission_policy_ok_and_strict_dto() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        server.rest_cmd_script["get_md_permission_policy"] = [
+            {"ok": True, "data": _policy_view()},
+        ]
+        view = await client.get_md_permission_policy()
+        reqs = cmd_requests(server, "get_md_permission_policy")
+        assert len(reqs) == 1
+        assert reqs[0]["body"]["params"] == {}
+        assert len(view) == 13
+        assert set(view) == {
+            "policy", "pending", "source", "policy_version", "qps_per_sec", "day",
+            "day_used", "day_limit", "subscription_symbol_limit", "used_symbols",
+            "last_fetch_ms", "last_fetch_ok", "last_reject_reason",
+        }
+        assert set(view["policy"]) == {
+            "policy_version", "qps_per_sec", "daily_limit",
+            "subscription_symbol_limit", "effective_at_ms",
+        }
+        assert view["policy"]["subscription_symbol_limit"] == 50
+        assert view["used_symbols"] == 12
+
+        # 严格 DTO：policy 不得为 null、source 仅三值、pending 可空或同形
+        assert set(MdPermissionPolicy.__required_keys__) == {
+            "policy_version", "qps_per_sec", "daily_limit",
+            "subscription_symbol_limit", "effective_at_ms",
+        }
+        assert set(MdPermissionPolicyView.__required_keys__) == {
+            "policy", "pending", "source", "policy_version", "qps_per_sec", "day",
+            "day_used", "day_limit", "subscription_symbol_limit", "used_symbols",
+            "last_fetch_ms", "last_fetch_ok", "last_reject_reason",
+        }
+        # 6 键摘要单独验（不借 13 键测试）
+        assert set(MdPermissionSummary.__required_keys__) == {
+            "policy_version", "qps_per_sec", "day_limit", "day_used",
+            "subscription_symbol_limit", "used_symbols",
+        }
+        assert set(MdPermissionSummary.__optional_keys__) == set()
+        for src in ("server", "cache", "default"):
+            server.rest_cmd_script["get_md_permission_policy"].append(
+                {"ok": True, "data": _policy_view(source=src)}
+            )
+            got = await client.get_md_permission_policy()
+            assert got["source"] == src
+        # 容忍旧 qps_burst 与未知扩展键（原样保留，不报错不剥键）
+        legacy = dict(view["policy"], qps_burst=5, future_field={"v": 1})
+        server.rest_cmd_script["get_md_permission_policy"].append(
+            {"ok": True, "data": _policy_view(policy=legacy, pending=dict(legacy))}
+        )
+        view3 = await client.get_md_permission_policy()
+        assert view3["policy"]["qps_burst"] == 5
+        assert view3["policy"]["future_field"] == {"v": 1}
+        assert view3["pending"]["qps_burst"] == 5
+
+        # 缺键 / 错型 / policy=null / source 非三值 → ProtocolError（不静默补 0），且不重试
+        bad_cases = [
+            {k: v for k, v in _policy_view().items() if k != "policy"},
+            {k: v for k, v in _policy_view().items() if k != "pending"},
+            _policy_view(day_limit="50000"),
+            _policy_view(policy=None),
+            _policy_view(policy=[1, 2, 3]),
+            _policy_view(policy={"policy_version": 3, "qps_per_sec": 20}),
+            _policy_view(policy={"policy_version": "3", "qps_per_sec": 20, "daily_limit": 1,
+                                 "subscription_symbol_limit": 1, "effective_at_ms": 0}),
+            _policy_view(pending={"policy_version": 4, "qps_per_sec": 40}),
+            _policy_view(pending="none"),
+            _policy_view(source="policy_file"),
+            _policy_view(source=None),
+            _policy_view(source=1),
+            _policy_view(last_fetch_ok="yes"),
+            _policy_view(used_symbols=[1, 2]),
+        ]
+        for bad in bad_cases:
+            server.rest_cmd_script["get_md_permission_policy"].append(
+                {"ok": True, "data": bad}
+            )
+            with pytest.raises(ProtocolError) as e:
+                await client.get_md_permission_policy()
+            assert e.value.code == "protocol_error"
+            assert e.value.cmd == "get_md_permission_policy"
+        n = len(cmd_requests(server, "get_md_permission_policy"))
+        assert n == 1 + 3 + 1 + len(bad_cases)
+        await client.close()
+
+
+async def test_r10_policy_unavailable_old_server_and_gate_denied() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        details = {
+            "scope": "market_data",
+            "reason": "policy_unavailable",
+            "op": "get_md_permission_policy",
+        }
+        server.rest_cmd_script["get_md_permission_policy"] = [
+            {
+                "ok": False,
+                "error": {
+                    "code": "unreachable",
+                    "message": "无可用行情权限策略",
+                    "details": details,
+                    "suggestion": "请稍后重试或检查策略下发",
+                },
+            }
+        ]
+        with pytest.raises(CommandError) as eu:
+            await client.get_md_permission_policy()
+        assert type(eu.value) is CommandError
+        assert eu.value.code == "unreachable"
+        assert eu.value.details == details
+        assert eu.value.suggestion == "请稍后重试或检查策略下发"
+        assert not isinstance(eu.value, UnsupportedFeature)
+        # 旧服务端：未知命令 malformed 原样透传（不映射 UnsupportedFeature），且拒绝后不重发
+        server.old_server = True
+        before_old = len(cmd_requests(server, "get_md_permission_policy"))
+        with pytest.raises(CommandError) as eo:
+            await client.get_md_permission_policy()
+        assert eo.value.code == "malformed"
+        assert "未知命令" in eo.value.message
+        assert not isinstance(eo.value, UnsupportedFeature)
+        await asyncio.sleep(0.15)
+        assert len(cmd_requests(server, "get_md_permission_policy")) == before_old + 1
+        server.old_server = False
+
+        # 401 need_login：GateDenied 保留 reason/details，不自动重试
+        server.rest_status["cmd:get_md_permission_policy"] = 401
+        server.rest_deny["cmd:get_md_permission_policy"] = {
+            "message": "[need_login] 请先登录 PowerQuant",
+            "details": {"reason": "need_login"},
+            "suggestion": "请先扫码登录 PowerQuant 账号",
+        }
+        before = len(cmd_requests(server, "get_md_permission_policy"))
+        with pytest.raises(GateDenied) as g401:
+            await client.get_md_permission_policy()
+        assert g401.value.code == "unauthorized"
+        assert g401.value.reason == "need_login"
+        assert g401.value.details == {"reason": "need_login"}
+        assert len(cmd_requests(server, "get_md_permission_policy")) == before + 1
+
+        await client.close()
+
+
+async def test_r11_market_command_scope_denied_exact_object() -> None:
+    """真实行情命令 scope_denied（非策略查询模拟 403）：原始对象逐键比较与继承/except 顺序。"""
+    assert issubclass(GateDenied, CommandError)
+    details = {
+        "reason": "scope_denied",
+        "scope": "md:api",
+        "channel": "md:pq:default",
+        "op": "md_subscribe",
+    }
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        server.rest_status["cmd:md_subscribe"] = 403
+        server.rest_deny["cmd:md_subscribe"] = {
+            "message": "[scope_denied] 当前账号未开通行情服务（md:api）",
+            "details": details,
+            "suggestion": "当前账号未开通行情服务，请到 pq-accounts 开通后重试",
+        }
+        before = len(cmd_requests(server, "md_subscribe"))
+        try:
+            await client.ensure_md_subscribed(["600519.SH"], channel="md:pq:default")
+        except GateDenied as e:  # 子类先接（except 顺序）
+            assert e.code == "forbidden"
+            assert e.reason == "scope_denied"
+            assert e.message == "[scope_denied] 当前账号未开通行情服务（md:api）"
+            assert e.details == details
+            assert e.suggestion == "当前账号未开通行情服务，请到 pq-accounts 开通后重试"
+        except CommandError as e:  # pragma: no cover —— GateDenied 必须先被接住
+            pytest.fail(f"GateDenied 先于 CommandError 捕获失败: {e!r}")
+        else:
+            pytest.fail("预期 GateDenied，但 md_subscribe 未抛异常")
+        await asyncio.sleep(0.15)
+        assert len(cmd_requests(server, "md_subscribe")) == before + 1
+        assert cmd_requests(server, "md_subscribe")[-1]["body"]["params"]["channel"] == "md:pq:default"
+
+        # 403 但 details 缺失/无 reason：GateDenied 保留原始对象，不编造字段
+        server.rest_deny["cmd:md_subscribe"] = {"message": "forbidden bare"}
+        with pytest.raises(GateDenied) as bare:
+            await client.ensure_md_subscribed(["600519.SH"], channel="md:pq:default")
+        assert bare.value.code == "forbidden"
+        assert bare.value.reason is None
+        assert bare.value.details is None
+        assert bare.value.message == "forbidden bare"
+
+        # 上游拒绝（ok=false 非闸码）保留原始对象为 CommandError
+        upstream_details = {"reason": "rate_limited", "limit_type": "qps", "limit": 2}
+        server.rest_status.pop("cmd:md_subscribe")
+        server.rest_deny.pop("cmd:md_subscribe")
+        server.rest_cmd_script["get_bars"] = [{
+            "ok": False,
+            "error": {
+                "code": "rate_limited",
+                "message": "[rate_limited] 行情请求过于频繁",
+                "details": upstream_details,
+                "suggestion": "稍后重试",
+            },
+        }]
+        with pytest.raises(CommandError) as up:
+            await client.get_bars("600519.SH", "D1", channel="md:pq:default")
+        assert type(up.value) is CommandError
+        assert up.value.code == "rate_limited"
+        assert up.value.details == upstream_details
+        assert up.value.suggestion == "稍后重试"
+
+        # WS 订阅拒绝保留原始错误对象（不自动重放）
+        ws_details = {
+            "reason": "scope_denied", "scope": "md:api",
+            "channel": "md:pq:default", "op": "subscribe",
+        }
+        server.subscribe_error = {
+            "code": "forbidden",
+            "message": "[scope_denied] 当前账号未开通行情服务（md:api）",
+            "details": ws_details,
+        }
+        ws_client = mk_client(server)
+        with pytest.raises(CommandError) as ws_err:
+            await ws_client.connect(["fut.tick:rb2705.SHFE"], channel="md:pq:default")
+        assert type(ws_err.value) is CommandError
+        assert ws_err.value.code == "forbidden"
+        assert ws_err.value.cmd == "subscribe"
+        assert ws_err.value.details == ws_details
+        assert ws_client._running is False
+        n_hs = len(server.ws_handshakes)
+        await asyncio.sleep(0.8)
+        assert len(server.ws_handshakes) == n_hs
+        await ws_client.close()
+        await client.close()
+
+
+async def test_r10_subscription_limit_error_fields_and_no_replay() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        details = {
+            "scope": "market_data",
+            "policy_version": 3,
+            "limit_type": "subscription",
+            "limit": 50,
+            "used_symbols": 49,
+            "requested_new_symbols": 2,
+            "channel": "md:stock-local1:default",
+            "op": "md_subscribe",
+        }
+        server.rest_cmd_script["md_subscribe"] = [
+            {
+                "ok": False,
+                "error": {
+                    "code": "subscription_limit",
+                    "message": "[subscription_limit] 订阅品种数超上限",
+                    "details": details,
+                    "suggestion": "请先退订不再需要的合约",
+                },
+            }
+        ]
+        with pytest.raises(SubscriptionLimitError) as e:
+            await client.ensure_md_subscribed(
+                ["600519.SH", "000001.SZ"], channel="md:stock-local1:default"
+            )
+        exc = e.value
+        assert isinstance(exc, CommandError)
+        assert exc.code == "subscription_limit"
+        assert exc.cmd == "md_subscribe"
+        assert exc.limit_type == "subscription"
+        assert exc.limit == 50
+        assert exc.used_symbols == 49
+        assert exc.requested_new_symbols == 2
+        assert exc.policy_version == 3
+        assert exc.details == details
+        assert exc.suggestion == "请先退订不再需要的合约"
+        await asyncio.sleep(0.15)
+        assert len(cmd_requests(server, "md_subscribe")) == 1
+        await client.close()
+
+
+async def test_r10_ws_1008_stops_reconnect_before_and_after_ready() -> None:
+    # 握手后 hello 前被 1008 关闭：在途 hello 立即以 GateDenied 失败，不等待超时、不重连
+    async with MockPQServer() as server:
+        server.close_on_hello = (1008, "need_login")
+        client = mk_client(server)
+        with pytest.raises(GateDenied) as e:
+            await client.connect([], resync_on_start=False)
+        assert e.value.code == "unauthorized"
+        assert e.value.reason == "need_login"
+        assert e.value.message == "[need_login] 请先登录 PowerQuant"
+        assert client._running is False
+        await asyncio.sleep(0.8)
+        assert len(server.ws_handshakes) == 1
+        await client.close()
+
+    # 就绪后服务端单次 1008 need_login：Stop 自动重连，交调用方重新登录
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        await client.connect([], resync_on_start=False)
+        assert client.connected is True
+        assert server._conn is not None
+        await server._conn.close(1008, "need_login")
+        await wait_until(lambda: client._subscribe_error is not None, timeout=3)
+        gate = client._subscribe_error
+        assert isinstance(gate, GateDenied)
+        assert gate.code == "unauthorized"
+        assert gate.reason == "need_login"
+        assert client._running is False
+        await asyncio.sleep(0.8)
+        assert len(server.ws_handshakes) == 1
+        await client.close()
+
+
+async def test_r10_handshake_rejected_probes_rest_401_403_no_reconnect() -> None:
+    async with MockPQServer() as server:
+        server.rest_status["/api/v1/status"] = 401
+        server.rest_deny["/api/v1/status"] = {
+            "message": "[need_login] 请先登录 PowerQuant",
+            "details": {"reason": "need_login"},
+            "suggestion": "请先扫码登录 PowerQuant 账号",
+        }
+        server.reject_next_ws = True  # 平台锁定态：WS 握手 401（未进入 hello）
+        client = mk_client(server)
+        with pytest.raises(GateDenied) as e:
+            await client.connect([], resync_on_start=False)
+        assert e.value.code == "unauthorized"
+        assert e.value.reason == "need_login"
+        assert e.value.suggestion == "请先扫码登录 PowerQuant 账号"
+        # 探活走 GET /api/v1/status（带 Bearer 探活），且只握手一次不重连
+        probe = [r for r in server.rest_requests if r["path"] == "/api/v1/status"]
+        assert len(probe) == 1
+        assert probe[0]["method"] == "GET"
+        assert probe[0]["headers"]["authorization"] == f"Bearer {DEFAULT_TEST_TOKEN}"
+        assert server.hello_seen == []
+        await asyncio.sleep(0.8)
+        assert len(server.ws_handshakes) == 1
+        await client.close()
+
+    async with MockPQServer() as server:
+        server.rest_status["/api/v1/status"] = 403
+        server.rest_deny["/api/v1/status"] = {
+            "message": "[scope_denied] 无行情数据授权",
+            "details": {"reason": "scope_denied", "scope": "market_data"},
+        }
+        server.reject_next_ws = True
+        server.reject_ws_status = 403
+        client = mk_client(server)
+        with pytest.raises(GateDenied) as e:
+            await client.connect([], resync_on_start=False)
+        assert e.value.code == "forbidden"
+        assert e.value.reason == "scope_denied"
+        assert e.value.details == {"reason": "scope_denied", "scope": "market_data"}
+        await asyncio.sleep(0.8)
+        assert len(server.ws_handshakes) == 1
+        await client.close()
+
+
+async def test_r10_subscribe_rejected_no_replay_on_reconnect() -> None:
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        await client.connect(["order:*"])
+        n_hs = len(server.ws_handshakes)
+        n_sub = len(server.subscribe_records)
+        assert n_hs == 1 and n_sub == 1
+        server.subscribe_error = {
+            "code": "subscription_limit",
+            "message": "[subscription_limit] 订阅超限",
+            "details": {
+                "limit_type": "subscription",
+                "limit": 10,
+                "used_symbols": 10,
+                "requested_new_symbols": 1,
+                "policy_version": 7,
+            },
+        }
+        await server.drop_connection()
+        await wait_until(lambda: len(server.ws_handshakes) >= n_hs + 1, timeout=4)
+        await wait_until(lambda: client._subscribe_error is not None, timeout=3)
+        assert isinstance(client._subscribe_error, SubscriptionLimitError)
+        assert client._subscribe_error.policy_version == 7
+        assert client._running is False
+        await asyncio.sleep(0.9)
+        # 被拒 subscribe 不自动重放：握手/订阅次数停在 2，无第三次
+        assert len(server.ws_handshakes) == n_hs + 1
+        assert len(server.subscribe_records) == n_sub + 1
+        await client.close()
+
+
+async def test_r10_get_bars_final_only_and_long_channel_passthrough() -> None:
+    """兼容组：旧字符串 remote_error / 短通道名输入原样透传（新对象形状见 test_r13_gaps）。"""
+    async with MockPQServer() as server:
+        client = mk_client(server)
+        server.bars = [{"ts": 1765500000000, "close": 1500.0}]
+        server.rest_cmd_script["get_bars"] = [
+            {
+                "ok": True,
+                "data": {
+                    "symbol": "600519.SH",
+                    "period": "D1",
+                    "actual_begin_ts": 1765500000000,
+                    "actual_end_ts": 1765500000000,
+                    "ts_convention": "end",
+                    "bars": [{"ts": 1765500000000, "close": 1500.0}],
+                    "meta": {
+                        "source": "server",
+                        "actual_begin_ts": 1765500000000,
+                        "actual_end_ts": 1765500000000,
+                        "gaps": [],
+                        "remote": None,
+                        "loading": False,
+                        "partial": True,
+                        "remote_error": "upstream timeout",
+                        "note": "部分回源",
+                    },
+                },
+            }
+        ]
+        data = await client.get_bars("600519.SH", "D1", channel="md:stock1:default")
+        req = cmd_requests(server, "get_bars")[-1]
+        params = req["body"]["params"]
+        # 桌面默认 include_forming=false：SDK 不发送该参数（只取 final）
+        assert params == {
+            "symbol": "600519.SH",
+            "period": "D1",
+            "channel": "md:stock1:default",
+        }
+        # 旧长通道名输入原样透传（兼容由服务端处理），回源 meta additive 键不丢
+        assert data["meta"]["loading"] is False
+        assert data["meta"]["partial"] is True
+        assert data["meta"]["remote_error"] == "upstream timeout"
+        assert data["meta"]["note"] == "部分回源"
+        assert "forming" not in data["meta"]
+        await client.close()
+

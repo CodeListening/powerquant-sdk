@@ -49,6 +49,14 @@ Legend: **green = open source in this repo**, grey = closed-source products. The
 | Heartbeat | Server heartbeat frames are ignored and refresh the silence timer; inbound silence beyond the timeout triggers reconnect (default 30 s, disableable) |
 | Market-data routing | Strategy class attribute `channel` (three-segment gateway id, e.g. `md:ctp:default`; required for market subscriptions); historical queries pass `source` through; bar `extra.src` is passed through for verification |
 
+### Market-data permissions and login gate (R10, additive)
+
+- **Login gate (locked by default)**: until the desktop app logs in to the platform, only seven whitelisted commands are reachable; all others return `unauthorized` `[need_login]` (WS closes with `1008 need_login`). The SDK maps 401/403/1008 to `GateDenied`/`GateDeniedError` (keeping `reason`), stops auto-reconnect, never loops QR login or replays rejected commands; unreadable WS handshakes are probed via `GET /api/v1/status`.
+- **Permission policy**: `getMdPermissionPolicy()` (Python `get_md_permission_policy()`) sends empty params and validates the 13-key response strictly (`ProtocolError` on missing/wrong types); unavailable policies return `unreachable` with `details.reason="policy_unavailable"`.
+- **Subscription limit**: error code `subscription_limit` maps to `SubscriptionLimitError` (symbol capacity cap, not a time rate limit; attributes `limitType`/`limit`/`usedSymbols`/`requestedNewSymbols`/`policyVersion`); rejected commands are not auto-replayed.
+- **Bars are final-only**: `getBars`/`get_bars` never return forming bars (desktop defaults to `include_forming=false`); empty results surface as `timeout`/`empty`/`unreachable`.
+- **Compatibility**: older clients still fail with `CommandError` on the new `subscription_limit` code and ignore added response keys; new SDKs pass through `malformed` "unknown command" from older desktops; legacy long channel names are accepted on input while outputs use canonical short three-segment IDs.
+
 ## Installation
 
 **Python** (package name `powerquant`, Python ≥ 3.10, runtime deps only `websockets` + `httpx`):

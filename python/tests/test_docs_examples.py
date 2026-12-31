@@ -55,6 +55,26 @@ def test_error_hierarchy() -> None:
     assert issubclass(PlaceOrderError, CommandError)
     assert issubclass(GateDenied, CommandError)
     assert issubclass(UnsupportedFeature, CommandError)
+    sl = powerquant.SubscriptionLimitError(
+        "subscription_limit", "[subscription_limit] 超限", cmd="md_subscribe",
+        details={
+            "limit_type": "subscription", "limit": 50, "used_symbols": 49,
+            "requested_new_symbols": 2, "policy_version": 3,
+        },
+        suggestion="先退订",
+    )
+    assert issubclass(powerquant.SubscriptionLimitError, CommandError)
+    assert (sl.code, sl.cmd, sl.limit_type, sl.limit, sl.used_symbols,
+            sl.requested_new_symbols, sl.policy_version, sl.suggestion) == (
+        "subscription_limit", "md_subscribe", "subscription", 50, 49, 2, 3, "先退订",
+    )
+    sl_bare = powerquant.SubscriptionLimitError("subscription_limit", "x")
+    assert (sl_bare.limit_type, sl_bare.limit, sl_bare.used_symbols,
+            sl_bare.requested_new_symbols, sl_bare.policy_version,
+            sl_bare.details, sl_bare.suggestion) == (None, None, None, None, None, None, None)
+    gd_reason = GateDenied("forbidden", "denied", details={"reason": "scope_denied"})
+    assert gd_reason.reason == "scope_denied" and gd_reason.details == {"reason": "scope_denied"}
+    assert GateDenied("unauthorized", "x").reason is None
     assert issubclass(ChannelRequiredError, PQError)
     assert not issubclass(ChannelRequiredError, ValueError)
     assert not issubclass(ChannelRequiredError, CommandError)

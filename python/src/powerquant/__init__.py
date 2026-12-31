@@ -6,6 +6,15 @@
   0.4.0 BREAKING：交易/账户 topic 去 asset 前缀（order:*/trade:*/position:*/account:*）。
   0.5.0：kline 改 range 查询（limit/begin_date/end_date）；
   get_bars 零历史行服务端回 empty（CommandError），其余列表查询合法零行回 ok=true + 空列表。
+  0.5.0 (R10)：新增 ``get_md_permission_policy``（13 键 DTO / ``MdPermissionSummary`` 6 键摘要）、
+  ``subscription_limit`` 错误码（``SubscriptionLimitError``，容量上限非时间限流）；
+  ``GateDenied.reason`` 透出 ``details.reason``（need_login / scope_denied）；
+  WS 1008 ``need_login`` 停自动重连；WS 握手失败先 REST 探活归类（401/403 不无限重连）；
+  被拒命令不自动重放；历史 ``get_bars`` 只取 final（桌面默认 ``include_forming=false``）。
+  0.5.0 (R13)：``get_md_permission_policy`` 严格 DTO（``policy`` 非 null、``pending`` 可空、``source`` 三值、
+  容忍 ``qps_burst`` 与未知扩展；查询本身不设 ``md:api`` 门，``scope_denied`` 由行情命令触发）；
+  手动 ``subscribe`` 被拒保留原已确认集合、重连只重发已确认集合；已知 WS 握手 401/403 优先于探活失败；
+  空 ``topics`` 的 ``connect`` 只发 ``hello``。
   0.6.0 BREAKING：根面只保留客户端/配置/策略、事件信封、canonical DTO 类型与错误判别类；
   低层协议构造器/词表/幂等键生成器与 BarGenerator 退出根导出。
   路由强制显式（W-4）：行情 channel 唯一三段 gateway id，删默认 channel 配置与
@@ -45,12 +54,13 @@ from .errors import (
     PlaceOrderInconsistentError,
     ProtocolError,
     PQError,
+    SubscriptionLimitError,
     SyncInconsistentError,
     UnknownOutcome,
     UnsupportedFeature,
 )
 from .protocol import Event, Req, Rsp
-from .client import ClientConfig, DiscoverResult, PlaceReceipt, PQClient, RetryContext
+from .client import ClientConfig, DiscoverResult, MarketWatch, PlaceReceipt, PQClient, RetryContext
 from .models import (
     Account,
     AccountInstrument,
@@ -64,6 +74,9 @@ from .models import (
     DiscoverPermissions,
     HedgeFlag,
     Instrument,
+    MdPermissionPolicy,
+    MdPermissionPolicyView,
+    MdPermissionSummary,
     Offset,
     Order,
     OrderMirror,
@@ -82,6 +95,7 @@ from .models import (
     SnapshotSource,
     Tick,
     Trade,
+    TradingRules,
 )
 from .strategy import Strategy
 
@@ -105,6 +119,10 @@ __all__ = [
     "HedgeFlag",
     "InconsistentStateError",
     "Instrument",
+    "MarketWatch",
+    "MdPermissionPolicy",
+    "MdPermissionPolicyView",
+    "MdPermissionSummary",
     "Offset",
     "Order",
     "OrderMirror",
@@ -131,9 +149,11 @@ __all__ = [
     "SecurityRow",
     "SnapshotSource",
     "Strategy",
+    "SubscriptionLimitError",
     "SyncInconsistentError",
     "Tick",
     "Trade",
+    "TradingRules",
     "UnknownOutcome",
     "UnsupportedFeature",
 ]

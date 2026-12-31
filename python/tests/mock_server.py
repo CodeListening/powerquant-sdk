@@ -158,8 +158,13 @@ class MockPQServer:
         self.unsubscribe_records: list[dict[str, Any]] = []
         self.ws_handshakes: list[dict[str, Any]] = []
         self.ws_paths: list[str] = []
-        #: 下一握手强制拒绝（模拟非法/缺失 token → 401）。
+        #: 下一握手强制拒绝（模拟非法/缺失 token → 401/403）。
         self.reject_next_ws: bool = False
+        self.reject_ws_status: int = 401
+        #: 非空 = 收到 hello 时直接按 (code, reason) 关闭连接（模拟 WS 1008 need_login 等）。
+        self.close_on_hello: tuple[int, str] | None = None
+        #: 非空 = 每个 subscribe 都回 ok=false 的该 error（模拟订阅被拒，如 subscription_limit）。
+        self.subscribe_error: dict[str, Any] | None = None
         #: 下一个 subscribe 的 gap 应答（None = 正常无缺口）。
         self.next_gap: dict[str, Any] | None = None
         #: gap=replay 时随应答补发的 replay 帧。
@@ -177,7 +182,11 @@ class MockPQServer:
         self.rest_get_script: dict[str, list[dict[str, Any]]] = {}
         #: HTTP 状态覆盖（GET 用 path，POST cmd 用 "cmd:<cmd>"）+ 挂起命令集合
         self.rest_status: dict[str, int] = {}
+        #: 401/403 拒绝时附加的错误字段（键同上：GET path 或 "cmd:<cmd>"；如 details.reason）
+        self.rest_deny: dict[str, dict[str, Any]] = {}
         self.hang_cmds: set[str] = set()
+        #: 挂起指定 GET 路径（模拟 REST 探活超时）。
+        self.hang_get_paths: set[str] = set()
         # ---- S4 场景开关
         #: 这些命令恒回 unsupported（message 点名通道与能力）。
         self.unsupported_cmds: set[str] = set()
@@ -187,13 +196,17 @@ class MockPQServer:
         self.caps_rows: list[dict[str, Any]] = [
             {
                 "gateway": "stock-local1:default",
-                "id": "md:stock-local1:default",
+                "id": "md:stock1:default",
                 "channel": "default",
                 "type": "stock-local1",
                 "connected": True,
                 "domains": ["market_data", "history", "universe", "company_info", "finance"],
+                "ops": [
+                    "subscribe_tick", "get_snapshots", "get_bars", "get_instruments",
+                    "get_f10", "get_finance", "get_xdxr",
+                ],
                 "commands": [
-                    "md_subscribe", "get_bars", "get_security_list", "get_f10",
+                    "md_subscribe", "get_snapshots", "get_bars", "get_security_list", "get_f10",
                     "get_finance", "get_xdxr",
                 ],
             }
@@ -385,14 +398,18 @@ class MockPQServer:
                 from websockets.http11 import Response
 
                 return Response(
-                    401,
-                    "Unauthorized",
+                    self.reject_ws_status,
+                    "Unauthorized" if self.reject_ws_status == 401 else "Rejected",
                     Headers([("Content-Type", "text/plain")]),
-                    b"unauthorized",
+                    b"rejected",
                 )
             except Exception:  # noqa: BLE001 —— 旧版本回退元组响应
                 pass
-        return (401, [("Content-Type", "text/plain")], b"unauthorized")
+        return (
+            self.reject_ws_status,
+            [("Content-Type", "text/plain")],
+            b"rejected",
+        )
 
     async def _handler(self, ws: Any) -> None:
         self._conn = ws
@@ -405,6 +422,11 @@ class MockPQServer:
                 if cmd == "hello":
                     params = req.get("params") or {}
                     self.hello_seen.append(params)
+                    if self.close_on_hello is not None:
+                        code, reason = self.close_on_hello
+                        self.close_on_hello = None
+                        await ws.close(code, reason)
+                        return
                     await ws.send(
                         json.dumps(
                             {
@@ -429,6 +451,21 @@ class MockPQServer:
                         )
                     )
                     self._ws_topics = list(params.get("topics") or [])
+                    if self.subscribe_error is not None:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "v": 1,
+                                    "type": "rsp",
+                                    "req_id": req["req_id"],
+                                    "cmd": "subscribe",
+                                    "ok": False,
+                                    "error": self.subscribe_error,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        continue
                     gap = self.next_gap
                     self.next_gap = None
                     await ws.send(
@@ -609,9 +646,9 @@ class MockPQServer:
                 status = int(self.rest_status.get(f"cmd:{cmd}") or self.rest_status.get(cmd) or 0)
             if status in (401, 403):
                 code = "unauthorized" if status == 401 else "forbidden"
-                return status, _rsp(
-                    req_id, cmd, {"ok": False, "error": {"code": code, "message": "mock denied"}}
-                )
+                err: dict[str, Any] = {"code": code, "message": "mock denied"}
+                err.update(self.rest_deny.get(f"cmd:{cmd}") or self.rest_deny.get(cmd) or {})
+                return status, _rsp(req_id, cmd, {"ok": False, "error": err})
             if not status:
                 err = scripted.get("error") or {}
                 if not scripted.get("ok", True):
@@ -624,6 +661,9 @@ class MockPQServer:
             return status, _rsp(req_id, cmd, scripted)
 
         if method == "GET":
+            if path in self.hang_get_paths:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._closing_event.wait(), timeout=30)
             status = int(self.rest_status.get(path) or 0)
             if path == "/api/v1/tokens" and auth.get("permission") != "admin":
                 return 403, _rsp(
@@ -648,7 +688,9 @@ class MockPQServer:
             cmd = cmap.get(path, path)
             if status in (401, 403):
                 code = "unauthorized" if status == 401 else "forbidden"
-                return status, _rsp("-", cmd, {"ok": False, "error": {"code": code, "message": "mock denied"}})
+                err = {"code": code, "message": "mock denied"}
+                err.update(self.rest_deny.get(path) or {})
+                return status, _rsp("-", cmd, {"ok": False, "error": err})
             if self.rest_get_script.get(path):
                 scripted = self.rest_get_script[path].pop(0)
             elif path in cmap:
@@ -661,7 +703,9 @@ class MockPQServer:
             st = int(scripted.get("status") or status or 200)
             if st in (401, 403):
                 code = "unauthorized" if st == 401 else "forbidden"
-                return st, _rsp("-", cmd, {"ok": False, "error": {"code": code, "message": "mock denied"}})
+                err = {"code": code, "message": "mock denied"}
+                err.update(self.rest_deny.get(path) or {})
+                return st, _rsp("-", cmd, {"ok": False, "error": err})
             return st, _rsp("-", cmd, scripted)
 
         return 404, _rsp("-", "http", {"ok": False, "error": {"code": "malformed", "message": f"mock 未实现 {method} {path}"}})
@@ -692,11 +736,11 @@ class MockPQServer:
                 "ok": False,
                 "error": {
                     "code": "unsupported",
-                    "message": f'[unsupported] 通道 "{params.get("channel") or "push"}" 不支持 {cmd}',
+                    "message": f'通道 "{params.get("channel") or "push"}" 不支持 {cmd}',
                 },
             }
         if self.old_server and cmd in (
-            self._S4_CMDS | {"sync_init", "sync_confirm", "md_unsubscribe"}
+            self._S4_CMDS | {"sync_init", "sync_confirm", "md_unsubscribe", "get_md_permission_policy"}
         ):
             return {"ok": False, "error": {"code": "malformed", "message": f"未知命令 {cmd}"}}
         if cmd in self._S4_CMDS:

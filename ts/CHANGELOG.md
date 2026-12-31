@@ -2,6 +2,22 @@
 
 版本政策：SemVer；破坏性变更须升 major 或按契约 `v2` 同步，弃用别名至少保留 1 个 minor。
 
+### 契约测试与行为缺口修复（R13，0.5.0 开发段内，信封仍 v1）
+
+- **共享契约向量消费测试**：新增 `ts/tests/fixture_contract.test.ts` 消费 `fixtures/contract/strategy-api-cases.json` 101 例与 14 条错误 details 样本（`parseFrame` 走真实入站帧 + `rspErrorPayload`），含 4 个负断言红测；`ts/tests/env.d.ts` 补 `node:fs`/`node:url`/`node:path` 测试类型声明。
+- **策略 DTO 收紧**：`parseMdPermissionPolicyView` 要求 `policy` 非 `null`、`pending` 可空或同形 5 键、`source` 仅 `server`/`cache`/`default`（导出 `MD_POLICY_SOURCES`）；`policy` 容忍 `qps_burst` 与未知扩展；6 键摘要单独校验。
+- **手动订阅拒绝后不丢原集合**：`subscribe()` 成功后写入 `_topics`/`_filter`/`_subscriptionChannel`；被拒保留原集合与一致态，重连只重发已确认集合。
+- **空 topics 与握手失败**：`connect()` 空 topics 只发 `hello` 不发空 `subscribe`（对齐 Python）；`_probeGate` 注释明确浏览器拿不到握手状态、不宣称识别所有握手失败（探活非 401/403 按普通断线退避）。
+- **旧桌面端兼容与测试**：新增 `ts/tests/r13_gaps.test.ts`（长通道 id + 嵌套 `remote_error` + 未知 `meta` 透传、三态分支、旧桌面端五格含 malformed 原样透传、`FakeWS.close` 两种关闭、`PQError` 基线）；修正 `getMdPermissionPolicy` 注释中「查询本身要求 `md:api`」误述；真实行情命令覆盖 `forbidden + scope_denied` 对象。**真实旧版本包未实跑，跨版本兼容标注「未确认」**。
+
+### 行情权限策略与登录门（R10，同步桌面端契约，additive）
+
+- **新增权限策略查询**：`getMdPermissionPolicy()`（严格空 `params`；成功应答 13 键，新增 interface `MdPermissionPolicy`（5 键）/ `MdPermissionPolicyView`（13 键）/ `MdPermissionSummary`（6 键摘要），`parseMdPermissionPolicyView` 严格校验；缺键或错型抛 `ProtocolError` 不静默补 0；无可用策略回 `unreachable`，`details={scope:"market_data",reason:"policy_unavailable",op:"get_md_permission_policy"}` 经 `CommandError.details` 原样透传，不映射 `UnsupportedFeatureError`；旧桌面端回 `malformed`「未知命令」原样透传）。
+- **新增错误码 `subscription_limit`**：新增 `SubscriptionLimitError(CommandError)`（属性 `limitType`/`limit`/`usedSymbols`/`requestedNewSymbols`/`policyVersion`；容量上限非时间限流，无 `retry_after`/`kind`）；`ERROR_CODES` 词表追加（17 码）；被拒命令不自动重放。
+- **身份/权限闸与登录门**：`GateDeniedError` 新增 `reason`（取 `details.reason`，如 `need_login` / `scope_denied`），`details`/`suggestion` 原样保留；REST 401/403、WS 握手不可读经 REST 探活、WS 关闭码 `1008`（含 `need_login`）统一归类 `GateDeniedError` 并停止自动重连，`lastGateError` 可读；被拒订阅不自动重放；403 `scope_denied` 不循环扫码。
+- **历史只取 final 与通道名兼容**：`getBars` 不暴露 `include_forming`（桌面默认 `false`，只返回 final）；`meta` 的 `loading`/`partial`/`remote_error`/`note` 等 additive 键原样透传；旧长通道名输入兼容、输出规范短三段（客户端不做名称归一）。
+- **契约镜像与测试**：`docs/strategy-api/*` 与 `fixtures/contract/strategy-api-cases.json` 随桌面端同步；README 对照表、测试 helper（1008 / 握手拒绝）与测试同步。版本号仍为 `0.5.0`（标签不动）。
+
 ### 历史归属收敛（W-10，破坏性变更，服务端主导）
 
 - 服务端拒收旧形订单 `source`（`strategy:<id>@<hash8>`），存量历史须先离线迁移（`ops/w10_migrate.py`）；`tokens.json` 根级 `used_ids` 使已用于下单的 token id 撤销/删除后均不可复用（缺失/损坏 fail-closed）。SDK 不生成旧形 `source`、不调用 token 管理命令，调用代码无需改动。

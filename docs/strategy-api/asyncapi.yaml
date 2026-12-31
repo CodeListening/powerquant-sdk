@@ -15,6 +15,18 @@ info:
     md_* / account_* / token_* / plugin_* / settings_* …）一律走 REST
     `POST /api/v1/cmd`（openapi.yaml，命令正本）。WS 上收到四命令之外的 cmd →
     `ws_command_removed` 拒绝信封（malformed，命令不分派）。
+    **登录门（默认锁）**：PowerQuant 账号未登录时，除七条登录白名单
+    （`get_auth_status` / `get_auth_mp_status` / `auth_qr_start` / `auth_qr_poll` /
+    `auth_mp_qr_start` / `auth_mp_qr_poll` / `auth_logout`）外的命令（含本面
+    hello / subscribe / unsubscribe / ping）一律回 `unauthorized` `[need_login]`
+    （details `{reason:"need_login"}`，行情命令加 `scope:"market_data"`）；无游客兜底；
+    服务重启可读密封平台会话并联网复验恢复登录态，短时离线（网络故障/5xx/429）先锁业务、
+    保留密文并周期复验（不等于凭证被拒），仅上游明确拒绝（401/403）才按失效须重新扫码，
+    外票重启须重新授权/按账号重选订阅。登录态失效时连接以 WS Close 1008 `need_login`
+    关闭（SDK 停止自动重连，须重新扫码）。
+    缺/坏凭证先于登录门（「Token 无效或已撤销」，不含 `[need_login]`）；`md:api` scope
+    未授权/撤销时行情访问回 `forbidden` `[scope_denied]`（details
+    `{reason:"scope_denied",scope:"md:api",channel?,op}`）。
     语义正本：docs/strategy-api/README.md；人类可读稿：docs/交易契约.md；
     通道分工：docs/接口通道分工.md。
 servers:
@@ -110,9 +122,18 @@ channels:
               未入 md_channels 的已注册网关走 canonical 兜底。
               filter additive：`filter{account?,asset?,kind?}` 为 pre-seq 会话级
               配置（与 channel_filter 同层同语义：字段内 OR、字段间 AND；省略字段
-              = 不约束，空数组 malformed；未知键 fail-closed）。filter 变更须重订阅
+              = 不约束，空数组 malformed；未知键 fail-closed）。显式 `filter.account: []`
+              一律 malformed（在授权域展开之前拒绝，不解释为「全量」，受限 trade 票不得
+              借此旁路扩域）。              filter 变更须重订阅
               （新 subscribe 携带新 filter），切换时清补发窗并触发 full_resync，
               客户端以 REST 快照校准。
+              **订阅拒绝与顺序**：超品种上限回 `subscription_limit`（WS 同 REST 错误信封，
+              details `{scope,policy_version,limit_type:"subscription",limit,used_symbols,
+              requested_new_symbols,channel?,op?}`，无 `retry_after*`/`kind`，须退订释放名额后重试）；
+              订阅失败（含 `subscription_limit`/`malformed`）只提交已确认意图，保留旧生效订阅集
+              与补发基线不变，不得把被拒 topic 带入重连重放。成功时订阅确认（ack）先于对应
+              replay 补发帧，二者与新增 live 一次定序；gap 判定依补发窗口（4096 帧）与
+              last_seq 连续性，窗口内 `replay`、超窗 `full_resync`。
               bar 帧在 `extra.src` additive 带来源标记（local/seed/server）。
               M6-10D2D additive：hq 历史回源 bar 在 `extra` 可带 `server_id`（写入
               行情服实例主键）与 `upstream_src`（hq 存储 `src` 原值 1=ctp-linux

@@ -33,7 +33,8 @@ def test_w7_canonical_dto_keys_match_between_python_and_ts() -> None:
         "Tick", "Bar", "Instrument", "Order", "Trade", "Position", "PositionRow",
         "PositionSnapshot", "PositionDetail", "Account", "AccountView", "RowMargin",
         "RowCommission", "AccountInstrument", "SecurityRow", "DiscoverChannel",
-        "DiscoverAccount", "DiscoverPermissions", "OrderMirror",
+        "DiscoverAccount", "TradingRules", "DiscoverPermissions", "OrderMirror",
+        "MdPermissionPolicy", "MdPermissionPolicyView", "MdPermissionSummary",
     ]
     for name in names:
         cls = getattr(pm, name)
@@ -59,5 +60,35 @@ def test_w7_public_client_surface_removed_and_named_ops_present() -> None:
         "get_order", "get_order_by_client_id", "get_orders", "get_positions",
         "get_position_details", "get_trades", "get_funds", "get_accounts",
         "get_account_instruments", "get_instruments", "discover", "resync",
+        "watch_market", "get_trader_status", "get_risk_status",
+        "get_md_permission_policy",
     ):
         assert callable(getattr(PQClient, present, None)), f"缺具名操作 {present}"
+    import powerquant
+    assert "TradingRules" in powerquant.__all__ and "MarketWatch" in powerquant.__all__
+    for name in (
+        "SubscriptionLimitError", "MdPermissionPolicy",
+        "MdPermissionPolicyView", "MdPermissionSummary",
+    ):
+        assert name in powerquant.__all__, f"根导出缺 {name}"
+
+
+def test_r10_permission_dtos_mirror_ts_interfaces() -> None:
+    ts = _ts_interfaces()
+    assert set(ts["MdPermissionPolicy"][0]) == {
+        "policy_version", "qps_per_sec", "daily_limit",
+        "subscription_symbol_limit", "effective_at_ms",
+    }
+    assert set(ts["MdPermissionPolicyView"][0]) == {
+        "policy", "pending", "source", "policy_version", "qps_per_sec", "day",
+        "day_used", "day_limit", "subscription_symbol_limit", "used_symbols",
+        "last_fetch_ms", "last_fetch_ok", "last_reject_reason",
+    }
+    assert set(ts["MdPermissionSummary"][0]) == {
+        "policy_version", "qps_per_sec", "day_limit", "day_used",
+        "subscription_symbol_limit", "used_symbols",
+    }
+    for name in ("MdPermissionPolicy", "MdPermissionPolicyView", "MdPermissionSummary"):
+        assert ts[name][1] == set(), f"{name} TS 不应有可选键"
+        clsobj = getattr(pm, name)
+        assert set(clsobj.__required_keys__) == ts[name][0]

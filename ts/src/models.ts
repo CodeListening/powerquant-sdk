@@ -357,7 +357,17 @@ export interface DiscoverChannel {
   last_data_ts: number | null;
 }
 
+export interface TradingRules {
+  order_types: string[];
+  offset_required: boolean;
+  quantity_unit: string;
+  simulation: boolean;
+}
+
 export interface DiscoverAccount {
+  account_id?: string;
+  status?: string;
+  trading_rules?: TradingRules;
   id: string;
   type: string;
   label: string;
@@ -478,6 +488,94 @@ function isNumOrNull(v: unknown): boolean { return v === null || (typeof v === "
 function isIntOrNull(v: unknown): boolean { return v === null || isInt(v); }
 function isStrArr(v: unknown): v is string[] { return Array.isArray(v) && v.every(isStr); }
 
+/** 行情权限策略现行版/待生效版（5 键）。 */
+export interface MdPermissionPolicy {
+  policy_version: number;
+  qps_per_sec: number;
+  daily_limit: number;
+  subscription_symbol_limit: number;
+  effective_at_ms: number;
+}
+
+export const MD_POLICY_SOURCES = ["server", "cache", "default"] as const;
+
+/** `get_md_permission_policy` 成功应答（13 键；无可用策略时服务端回 unreachable）。
+ *
+ * `policy` 必为 5 键策略对象（不得 null；容忍旧 `qps_burst` 等扩展键原样保留），
+ * `pending` 同形或 null，`source` 仅 `server`/`cache`/`default`。
+ */
+export interface MdPermissionPolicyView {
+  policy: MdPermissionPolicy;
+  pending: MdPermissionPolicy | null;
+  source: (typeof MD_POLICY_SOURCES)[number];
+  policy_version: number;
+  qps_per_sec: number;
+  day: string;
+  day_used: number;
+  day_limit: number;
+  subscription_symbol_limit: number;
+  used_symbols: number;
+  last_fetch_ms: number | null;
+  last_fetch_ok: boolean | null;
+  last_reject_reason: string | null;
+}
+
+/** `get_md_status` / `md_status` 的 `md_permission` 6 键摘要（无策略时六键全 0）。 */
+export interface MdPermissionSummary {
+  policy_version: number;
+  qps_per_sec: number;
+  day_limit: number;
+  day_used: number;
+  subscription_symbol_limit: number;
+  used_symbols: number;
+}
+
+export const MD_PERMISSION_POLICY_KEYS = [
+  "policy_version", "qps_per_sec", "daily_limit", "subscription_symbol_limit", "effective_at_ms",
+] as const;
+
+export const MD_PERMISSION_SUMMARY_KEYS = [
+  "policy_version", "qps_per_sec", "day_limit", "day_used", "subscription_symbol_limit", "used_symbols",
+] as const;
+
+function validPolicy(p: unknown): boolean {
+  if (!isObj(p)) return false;
+  return MD_PERMISSION_POLICY_KEYS.every((k) => isInt(p[k]));
+}
+
+/** 严格校验 `get_md_permission_policy` 13 键应答（缺键/错型抛 ProtocolError，不静默补 0）。 */
+export function parseMdPermissionPolicyView(data: unknown, cmd = "get_md_permission_policy"): MdPermissionPolicyView {
+  const bad = (why: string): never => {
+    throw new ProtocolError(`${cmd} 响应协议形状非法: ${why}`, cmd, { reason: why });
+  };
+  if (!isObj(data)) return bad("data 非对象");
+  if (!("policy" in data)) bad("缺 policy 键");
+  if (!validPolicy(data.policy)) bad("policy 须为 5 键策略对象（不得为 null）");
+  if (!("pending" in data)) bad("缺 pending 键");
+  if (data.pending !== null && !validPolicy(data.pending)) {
+    bad("pending 须为 5 键策略对象或 null");
+  }
+  for (const k of [
+    "policy_version", "qps_per_sec", "day_used", "day_limit",
+    "subscription_symbol_limit", "used_symbols",
+  ] as const) {
+    if (!isInt(data[k])) bad(`${k} 缺失或非整数`);
+  }
+  if (!isStr(data.source) || !(MD_POLICY_SOURCES as readonly string[]).includes(data.source)) {
+    bad("source 缺失或非 server/cache/default");
+  }
+  if (!isStr(data.day)) bad("day 缺失或非字符串");
+  if (!("last_fetch_ms" in data) || !isIntOrNull(data.last_fetch_ms)) bad("last_fetch_ms 须为整数或 null");
+  if (!("last_fetch_ok" in data) || (data.last_fetch_ok !== null && !isBool(data.last_fetch_ok))) {
+    bad("last_fetch_ok 须为布尔或 null");
+  }
+  if (!("last_reject_reason" in data) ||
+      (data.last_reject_reason !== null && !isStr(data.last_reject_reason))) {
+    bad("last_reject_reason 须为字符串或 null");
+  }
+  return data as unknown as MdPermissionPolicyView;
+}
+
 /** 严格校验 GET /api/v1/discover 响应 DTO；残缺或类型错抛 ProtocolError（绝非 UnsupportedFeature）。 */
 export function parseDiscover(data: unknown): DiscoverResult {
   const bad = (why: string): never => {
@@ -504,6 +602,14 @@ export function parseDiscover(data: unknown): DiscoverResult {
     const r = raw as Json;
     if (!isStr(r.id) || !isStr(r.type) || !isStr(r.label)) bad(`accounts[${i}] 字符串必填键缺失`);
     if (!isBool(r.enabled) || !isStrArr(r.ops) || !isInt(r.ops_count)) bad(`accounts[${i}] 必填键类型错`);
+    if (("account_id" in r && !isStr(r.account_id)) || ("status" in r && !isStr(r.status))) {
+      bad("账户标识或状态类型错");
+    }
+    const rules = r.trading_rules;
+    if ("trading_rules" in r && (!isObj(rules) || !isStrArr(rules.order_types) ||
+        !isBool(rules.offset_required) || !isStr(rules.quantity_unit) || !isBool(rules.simulation))) {
+      bad("账户 trading_rules 类型错");
+    }
   }
   const p = data.permissions as Json;
   if (!isStr(p.permission) || !isBool(p.local_session) || !isStrArr(p.visible_scopes) || !isBool(p.accounts_visible)) {

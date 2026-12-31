@@ -8,7 +8,7 @@
 ## 1. 前置：装桌面端
 
 1. 下载并安装 **PowerQuant 桌面端**（闭源、免费）：**[下载 PowerQuant 桌面端](https://www.powerquant.top/download)**。
-2. 启动桌面端，完成期货账户的交易自动登录（账户在桌面端内管理，SDK 不接触账户口令）。
+2. 启动桌面端，完成**平台登录**（默认锁：未登录时业务命令回 `unauthorized [need_login]`，WS 以关闭码 `1008 need_login` 断开，SDK 抛 `GateDenied` 并停止自动重连；桌面端重启不恢复登录，需重新授权）与期货账户的交易自动登录（账户在桌面端内管理，SDK 不接触账户口令）。
 3. API 服务默认监听本机 `127.0.0.1:9600`（REST + WebSocket，鉴权恒开）。远程部署属进阶场景，见 [FAQ：能否远程连接](faq.md#能否远程连接桌面端)。
 
 ## 2. 创建 API 凭证（token）
@@ -82,6 +82,7 @@ if __name__ == "__main__":
 - [ ] 下单返回 `PlaceReceipt`（`state == "accepted"` 只表示受理）；
 - [ ] `on_order` 跟到终态（`filled / cancelled / rejected / risk_rejected`）；
 - [ ] 断网重连后策略自动恢复（补发或重同步期间 SDK 拒单，恢复后继续）。
+- [ ] 若收到 `GateDenied(reason="need_login")` 或 `SubscriptionLimitError`：分别按 [`troubleshooting.md`](troubleshooting.md) 的登录门/订阅上限处置（SDK 已停止自动重连/不自动重放，重登或退订后再试）。
 
 **幂等与重启恢复**：
 

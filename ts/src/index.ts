@@ -5,7 +5,7 @@ export const VERSION = "0.5.0";
 export {
   PQClient, type PQClientOptions, type PlaceOrderParams,
   type RetryContext, type PlaceReceipt,
-  type EventHandler, type ResyncHandler, type StateHandler,
+  type EventHandler, type ResyncHandler, type StateHandler, type MarketWatch,
 } from "./client.js";
 export {
   Strategy, type RunOptions,
@@ -16,12 +16,13 @@ export {
 export {
   PQError, CommandError, ChannelRequiredError, PlaceOrderError, UnknownOutcomeError,
   InconsistentStateError, GateDeniedError, ProtocolError, UnsupportedFeatureError,
-  SyncInconsistentError, PlaceOrderInconsistentError,
+  SyncInconsistentError, PlaceOrderInconsistentError, SubscriptionLimitError,
 } from "./errors.js";
 export type {
   Direction, Offset, OrderType, OrderStatus, HedgeFlag, Period, AssetClass, CallPut,
   SnapshotSource, Permission, Tick, Bar, Instrument, Order, Trade, Position,
   PositionRow, PositionSnapshot, PositionDetail, Account, AccountView, RowMargin,
   RowCommission, AccountInstrument, SecurityRow, SecurityListPage, OrderMirror,
-  DiscoverChannel, DiscoverAccount, DiscoverPermissions, DiscoverResult, ResyncResult,
+  DiscoverChannel, DiscoverAccount, DiscoverPermissions, DiscoverResult, ResyncResult, TradingRules,
+  MdPermissionPolicy, MdPermissionPolicyView, MdPermissionSummary,
 } from "./models.js";

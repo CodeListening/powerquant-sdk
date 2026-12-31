@@ -38,7 +38,8 @@ async def wait_until(pred, timeout: float = 3.0, step: float = 0.02) -> None:
 
 class SilentStrategy(Strategy):
     session = "silent-session"
-    topics = ["order:*"]
+    topics = ["order:*", "fut.tick:*"]
+    channel = "md:ctp:default"
 
 
 async def test_stopped_is_silent_heartbeat_only_and_resumed_recovers() -> None:

@@ -2,7 +2,7 @@
 
 > 状态：**v2.0**（2026-12-20，SDK 0.2.0 决策包 §7 终审批准：**WS 命令面整体移除，
 > REST-first**；未公开无过渡期义务）。v1.0 冻结件 = 2026-12-14 `feat/strategy-api-v1`
-> 落地件。消费方 =
+> 落地件。上游正本 = `docs/reviews/sdk-020-decision-pack-20261220.md` §7；消费方 =
 > 服务端（`server/src/ws.rs` / `http.rs` / `cli.rs`）、Python SDK（`sdk/public/python/`）、
 > TS SDK（WP-C）、第一方界面与 CLI；契约向量（`fixtures/contract/strategy-api-cases.json`，
 > 双侧测试共读）。
@@ -18,10 +18,11 @@
 > 撤单、各类查询、管理面与探活 `ping`）走 `POST /api/v1/cmd` 与 GET；WS 连接
 > **只**承载会话四命令 `hello` / `subscribe` / `unsubscribe` / `ping` 与事件推送
 > （含断线补发、心跳）。完整判定规则见 `docs/接口通道分工.md`。
-> 计数分母（规格 §5.1，真源 `authz.rs` / `http.rs` / `ws.rs`，四个分母不可混用）：
-> 分类全集 **84** = Read **41** / Trade **9** / Admin **34**（含 WS 会话四命令）；
-> REST 命令可达 **81** 条（含 `ping`，全部经 `POST /api/v1/cmd`）；WS 会话命令 **4** 条
-> （含 `ping`）；`/api/v1` GET **16** 条（15 Read + `/api/v1/tokens` Admin，含
+> 计数分母（规格 §5.1，真源 `authz.rs` 的 `COMMAND_TABLE` / `GET_ROUTE_TABLE` / `LOGIN_WHITELIST`
+> 与 `ws.rs` 的 `WS_COMMANDS`，四个分母不可混用；R10 契约向量实测冻结）：
+> 分类全集 **86** = Read **42** / Trade **9** / Admin **35**（含 WS 会话四命令）；
+> REST 命令可达 **83** 条（含 `ping`，全部经 `POST /api/v1/cmd`）；WS 会话命令 **4** 条
+> （`hello` / `subscribe` / `unsubscribe` / `ping`）；`/api/v1` GET **16** 条（15 Read + `/api/v1/tokens` Admin，含
 > `/api/v1/discover`；W-5 删旧 `/api/v1/kline`、`/api/v1/latest_bar` −2），另免鉴权 `/health` **1** 条、`/ws` 升级 **1** 条。
 
 | 面 | 承载 | 机器正本 |
@@ -41,6 +42,63 @@
   `source = strategy:<token-id>`；旧形态 `strategy:<id>@<hash8>` 自 W-10 起拒收
   （解析/装载一律 malformed/fail-closed，存量历史须先经离线迁移），新写入永不生成旧形态。
   正本：`docs/凭证身份与订阅修改方案.md`（§1 身份模型）。
+
+## 登录门与权限口径（MD-W2 / R10）
+
+- **统一登录门（默认锁）**：PowerQuant 账号未登录时，除七条登录白名单
+  （`get_auth_status` / `get_auth_mp_status` / `auth_qr_start` / `auth_qr_poll` /
+  `auth_mp_qr_start` / `auth_mp_qr_poll` / `auth_logout`）外的全部命令（含 WS 会话命令）
+  一律回 `unauthorized`：message `[need_login] 请先登录 PowerQuant`，details
+  `{reason:"need_login"}`（行情命令另带 `scope:"market_data"`），REST HTTP **401**。
+  无游客兜底；**P8 裁决（2026-12-30）**：所有新 Engine 一律匿名起步（桌面/无头/新旧版本密文全覆盖，只认本实例新扫码），同实例断网可重验，回退旧版无保护；短时离线（网络故障/5xx/429）先锁业务、保留密文并周期复验（不等于凭证被拒），仅上游明确拒绝（401/403）才按失效须重新扫码，外票重启须重新授权。
+- **过门次序（真源 `authz.rs` / `ws.rs`）**：先按分类表验身份（缺 Token / Token 无效或
+  已撤销回 `unauthorized`「Token 无效或已撤销」，message **不含** `[need_login]`，details 缺席，
+  REST HTTP **401**）→ 权限档（已认证但不足回 `forbidden` HTTP **403**；七登录白名单只豁免
+  登录门、不豁免原权限档）→ 平台登录门（锁定态非七白名单回 `401 [need_login]`，在通用限流前）→
+  通用 QPS/日配额 → WS 白名单四命令 → `md:api` scope。全部 GET 路由按 `GET_ROUTE_TABLE`
+  分档，账户域 GET 按授权域裁剪：越权账户/未授权账户域拒绝回 **403** `forbidden`。
+- **行情 scope `md:api`**：已登录但未授权或撤销 `md:api` 时行情访问回 `forbidden`：
+  message `[scope_denied]` 起头，details `{reason:"scope_denied",scope:"md:api",channel?,op}`，
+  REST HTTP **403**；登录/已登录态恢复自动连接行情通道，跳过停用、自动连接关与 Manual 调度通道，pq 另验 `md:api` 权益；登出/登录失效断开全部行情通道含手动连接。
+- **用量与限额**：`rate_limited`（`limit_type` ∈ `qps`/`daily`/`quota_ledger`）先判日配额
+  （`daily`/`quota_ledger`）再判滑窗 QPS，均带 `scope:"market_data"`（账本 `quota_ledger` 必带
+  `scope`）；`quota_ledger` 的 `reason:"quota_ledger_unavailable"` 不带 `used`。并发刷新忙
+  忙拒仅强制 pq 刷新 `instruments_pq_refresh` 回 `{reason:"refresh_inflight",op}`（无 scope/limit_type/retry），
+  通用 `instruments_refresh` 无 busy 承诺。订阅品种数上限超限 `subscription_limit`（容量上限，非时间限流，不带
+  `retry_after*`）。权限策略由服务端下发并约 30s 内跨设备生效，多设备合计可超限属已知限制（P0-01）。
+  日配额按北京自然日、账本 `accounts/<账户哈希>/md_quota.json` 落盘重启不清零；账本损坏/缺失
+  按 fail-closed 回 `quota_ledger`。
+- **旧全局订阅隔离**：升级不迁移、不删除旧全局 `md_subscriptions` 段；账户维度订阅落
+  `accounts/<账户哈希>/md_subscriptions.json`，与旧全局订阅隔离，升级后提示按账号重选订阅。
+- **存量交易能力冻结**：登录门只限制未登录访问，不宣称物理禁用存量交易能力。
+- **WS 会话**：登录态失效时连接以 Close 1008 `need_login` 关闭（SDK 停止自动重连并重新扫码）。
+  WS 的 `subscribe` 携显式 `filter.account: []` 须在授权域展开前回 `malformed`（不展开为全量）。
+
+### 登出撤销失败与恢复（P8 裁决，2026-12-30）
+
+- **启动**：所有新 Engine 一律匿名起步（桌面、无头、新旧版本密文全覆盖，只认本实例新扫码）；
+  同实例断网可重验；回退旧版无保护。
+- **登出三败**（清密文 + 主/备墓碑全失败）：本地先退出；`POST /api/v1/cmd` 的 `auth_logout`
+  恒回 HTTP **200** + `ok:false` + `error.code="inconsistent"`，固定 `message`
+  「本机已退出，撤销未确认。请修复数据目录写入权限或释放空间后重试登出，再重新扫码。」，
+  `suggestion`「仍失败请联系管理员，勿回退旧版。」；**无 `data` / `details`，不自动重试**。
+  401/403 探活保持原匿名响应；外部票据撤销失败独立报「外部票据撤销未确认，请管理员核查并重签」，
+  不声称已留墓碑、不覆盖三败。UI 本地先匿名，取码/轮询/离线均保留告警
+  （`revokeError`），仅服务端核实清空成功或新扫码登录成功才清除；未知异常仅提示「结果未知」，
+  不虚称成功或已撤销。
+- **诊断可见性**：`get_auth_status.snapshot` 仅 privileged（LocalSession、admin 含有效 admin 外票）
+  见固定 `revoke_error`；其余（含外票）`revoke_error:null`，匿名后外票仍 401；
+  `get_auth_status.snapshot` 不新增 `status`/`diagnostics`/`readiness`/`health` 字段；
+  `/api/v1/status`、`diagnostics`、`readiness`、`/health` 不加字段、不改健康；
+  重启无法判断历史三败，仅进程内告警。
+- **三败审计**：`audit_log` 与 tracing 仅 `auth.sealed_revoke` +
+  `source=logout|upstream|cleanup`、`outcome=cleared|primary|fallback|unconfirmed`，
+  去 path 与原始异常；审计失败不改命令结果。禁票、密文、指纹、Cookie、账号、路径、URL、原错
+  进入任何投影（不泄凭据/路径原文）。
+- **恢复**：人工停全部实例 → 数据目录仅将 `settings.json` 的 `auth.session_key_sealed` 置空
+  （保留其余键）→ 复读确认 → 才可清对应 `auth_revoked.marker` / `auth_revoked.fallback.marker`
+  （普通文件）→ 再启扫码；禁递归删、禁删 `tokens*`、禁整删配置；目录冲突交管理员；无新 CLI；
+  新扫码不代表远端旧会话已注销。
 
 ## 文件导航
 
@@ -82,7 +140,7 @@ schema 校验消费方：Python SDK 测试（`sdk/public/python` pytest 读本�
 | `get_f10` | `{symbol, channel, section?}` | `company_info` | 缺 `section` 为目录 `{channel,gateway,symbol,sections:[{name,file,size}],note?}`（零目录带 `note`）；带 `section` 为 `{channel,gateway,symbol,section,text[,note]}`；正文命中用词词表置空并附 `note`；栏目不存在/空 → `empty`（details 带 `channel/op/symbol/reason`，reason=`no_data` 或 `not_in_universe`） |
 | `get_finance` | `{symbol, channel}` | `finance` | `{channel,gateway,symbol,finance}`（磁盘缓存同日有效，跨日刷新；负缓存 60s） |
 | `get_xdxr` | `{symbol, channel}` | `finance` | `{channel,gateway,symbol,count,records,note?}`（全史一次抓全、24h 有效；负缓存 60s）；合法零行（无除权除息记录）保留空 `records` 并带 `note` |
-| `get_bars` | `{symbol, period, channel, limit?, begin_date?, end_date?}`（`channel` 必填三段 gateway id，显式选实例、缺能力直接报错、不回退；`source` 参数已退役）| 来源链 | `{symbol,period,actual_begin_ts,actual_end_ts,ts_convention,bars,meta{source,actual_begin_ts,actual_end_ts,gaps,remote,note?}}`；零历史行回 `empty`（`details` 含 `channel/op/symbol/period/begin_date/end_date/limit/reason`），不再 ok 空页 + `meta.note`；`source`（含 `auto`）显式传入拒 `malformed`；最新 final bar 取同实例查询尾行（`limit=1`）；bar 仅来自原生历史（`HistorySource`）或通道原生推送（现无），不做 tick 合成 |
+| `get_bars` | `{symbol, period, channel, limit?, begin_date?, end_date?}`（`channel` 必填三段 gateway id，显式选实例、缺能力直接报错、不回退；`source` 参数已退役）| 来源链 | 有根成功：`{symbol,period,actual_begin_ts,actual_end_ts,ts_convention,bars,meta}`，`meta` 精确键集 `source/actual_begin_ts/actual_end_ts/gaps/remote/loading/partial`（`meta.remote` 为规范短三段；部分回源失败另带 `remote_error{code,message}` 与 `note:"回源失败：缺口如实保留"`）；历史口只取 final、`limit` 取最近 N 根、不附 forming（桌面默认 `include_forming=false`；无 `limit` 本地叠 forming 属独立展示路径）；零根三态：在途 `timeout`（`details` 含 `reason:"loading"`、`loading:true`、`partial:true`、`note`）、已证空 `empty`（`reason:"no_data"`）、源失败 `unreachable`（`reason:"upstream_error"`、`upstream_code`、`upstream_error`、`note`），`details` 另含短三段 `channel`/`op`/`symbol`/`period`/`begin_date`/`end_date`/`limit`；`source`（含 `auto`）显式传入拒 `malformed`；最新 final bar 取同实例查询尾行（`limit=1`）；bar 仅来自原生历史（`HistorySource`）或通道原生推送（现无），不做 tick 合成 |
 | `get_channel_caps` | `{channel?}` | — | `{channels:[{id,channel,type,assets,domains,commands,tick_mode,connected,notice}]}`（`id` 为三段 gateway id `md:<type>:<label>`）；缺省列全部 `market_data` 网关；`commands` 映射 `market_data→md_subscribe` / `history→get_bars` / `universe→get_security_list` / `company_info→get_f10` / `finance→get_finance,get_xdxr` |
 | `get_detail` | `{channel, kind:"tick", symbol, begin_ts?, end_ts?, limit?}` | `history`（仅 qmt 登记） | `{channel,kind,symbol,begin_ts,end_ts,limit,count,ticks:[…],decoded:{snapshots,unknown,malformed}}`；半开区间 `[begin_ts, end_ts)`，limit 缺省 1000 上限 10000；非 tick kind 回 `unsupported`（details 带 `supported_kinds:["tick"]`）；区间无 tick 回 `empty`（`reason=no_data`）；未连接回 `unreachable` |
 
@@ -92,8 +150,9 @@ schema 校验消费方：Python SDK 测试（`sdk/public/python` pytest 读本�
   恒 `None` 缺席；`board` 无真实上游来源，禁止猜板块或写死。旁路 `lot_size` 与
   canonical `lot_size` 不同源，不宣称同形。
 - 直观错误约定：参数词表外/必需键缺 → `malformed`；目标通道无该能力 →
-  `unsupported`（message 以 `[unsupported]` 起头并点名通道，`suggestion` 指向
-  `get_channel_caps`）；通道未连接/数据未就绪 → `unreachable`。
+  `unsupported`（服务端 message 为纯业务文案并点名规范短三段通道，`suggestion` 指向
+  `get_channel_caps`；SDK `CommandError` 拼 `[{code}]` 后恰有一个词头，不再手写重复前缀）；
+  通道未连接/数据未就绪 → `unreachable`（同样纯文案）。
 - **订阅回执逐标的（SUBS-FIELDS additive）**：`md_subscribe` 成功应答在既有汇总键
   （`added` / `expanded_symbols` / `derived_legs` / `channels` / `route`）之外新增
   `symbols[]`，按请求符号序逐项给出 `{symbol, ok, effective_channel, fields, seed_status}`：
@@ -106,12 +165,24 @@ schema 校验消费方：Python SDK 测试（`sdk/public/python` pytest 读本�
   仍回整单 `malformed`。WS `subscribe` 的 `md_expansion` 同步新增 `symbols[]`（同类逐项条目，
   失败 `reason` ∈ `invalid_symbol` / `index_not_allowed` / `limit_exceeded` / `readonly`）。
 
+### 行情权限查询与合约表刷新（R10）
+
+| 命令 | 档位 | params | 应答 / 错误 |
+|---|---|---|---|
+| `get_md_permission_policy` | Read | 严格 `{}`（非对象/未知键拒 `malformed`） | 有效策略 13 键：`policy`（恒为 5 键 `policy_version/qps_per_sec/daily_limit/subscription_symbol_limit/effective_at_ms`，成功不为 `null`）、`policy_version`、`qps_per_sec`、`day`（北京日 `YYYY-MM-DD`）、`day_used`、`day_limit`、`subscription_symbol_limit`、`used_symbols`、`last_fetch_ms`、`last_fetch_ok`、`last_reject_reason`、`source`、`pending`；无可用策略回 `unreachable`，details 精确 `{scope:"market_data",reason:"policy_unavailable",op:"get_md_permission_policy"}`；`used_symbols` 按原授权域（原签发 owner）投影可见且未暂停的**生效**订阅品种去重数（特权身份看全量并集；策略不可用且保留订阅意愿时计数为 0，不数盘上意愿行），与 `get_md_status`、`GET /api/v1/status` 三面同值 |
+| `get_md_status` | Read | — | `md_permission` 摘要 6 键 `{policy_version,qps_per_sec,day_limit,day_used,subscription_symbol_limit,used_symbols}`（无策略时四个限额键为 0 哨兵，`day_used` 仍取账号账本真实用量，`used_symbols` 取生效用量：策略不可用且保留意愿时为 0，非一律六零）；`used_symbols` 同上述原授权域投影去重口径，`day_used` 为账号级账本且三面一致；`GET /api/v1/status` 只读调用同一投影，不写订阅/配额状态 |
+| `instruments_refresh` | Admin | 严格 `{}`（拒客户端指定来源；非对象/未知键 `malformed`） | 成功 `{report,status,instruments_pq}`；链首日限闸 details 带 `op:"instruments_refresh"`、`kind:"instruments"`、无 `channel`；无并发 busy 特例 |
+| `instruments_pq_refresh` | Admin | 严格 `{}` | 强制走 pq 会话面分页取表绕来源链；并发中 `{reason:"refresh_inflight",op:"instruments_pq_refresh"}` |
+
+其他命令档位：`diagnostics_export`（Admin，含审计尾部）、`get_announcements`（Read）、
+`feedback_submit`（Trade，写语义）。
+
 ### 空值与错误语义（规格 §6，三类空须可区分）
 
 | 类 | 情形 | 回码/形状 | details / 标注 |
 |---|---|---|---|
 | ① 上游无行情数据 / 数据域为空 | 有该能力但区间无 tick / 快照全缺席 / 栏目不存在 / 码表外符号 / 未知订单或幂等键 | `ok=false`，`code=empty` | `details` 必含 `channel`（或 `account`）/ `op` / 关键参数（`symbol`/`symbols`/`begin_ts`/`end_ts`/`order_id`/`client_order_id` 等）/ `reason`（枚举 `no_data`｜`not_in_universe`；快照另带 `missing_symbols`）；`get_f10`/`get_finance`/`get_xdxr` 经能力层统一 `channel/op/symbol/reason` |
-| ② 通道无此能力 / 不支持的周期·类型·kind | 通道 ops 不含该操作；`get_detail` 非 tick kind；`get_bars` 非支持周期；`subscribe_tick`/`get_snapshot` 无能力 | `ok=false`，`code=unsupported` | `details` 必含 `channel` / `op` / 请求参数回显（如 `symbol`/`period`/`kind`/`symbols`、`get_bars` 另含 `begin_date`/`end_date`/`limit`、`get_detail` 另含 `supported_kinds` 与 `begin_ts`/`end_ts`）/ `supported_ops` / `unsupported_ops` / `doc_ref`（`resources/channel_ops_doc.json#<op>`）；`get_bars` 周期不支持另带 `reason` 说明 |
+| ② 通道无此能力 / 不支持的周期·类型·kind | 通道 ops 不含该操作；`get_detail` 非 tick kind；`get_bars` 非支持周期；`subscribe_tick`/`get_snapshots` 无能力 | `ok=false`，`code=unsupported` | `details` 必含 `channel` / `op` / 请求参数回显（如 `symbol`/`period`/`kind`/`symbols`、`get_bars` 另含 `begin_date`/`end_date`/`limit`、`get_detail` 另含 `supported_kinds` 与 `begin_ts`/`end_ts`）/ `supported_ops` / `unsupported_ops` / `doc_ref`（`resources/channel_ops_doc.json#<op>`）；`get_bars` 周期不支持另带 `reason` 说明 |
 | ③ 合法零行列表（账户域：当日无记录） | `get_orders` 当日无委托、`get_trades` 当日无成交、`get_positions` 当日无持仓、`get_position_details` 无明细、`get_xdxr` 无记录、`get_security_list`/`get_f10` 零行、`get_accounts`/资金无记录 | `ok=true` 保留空数组/空表 | 必须带显式注记：顶层 `note`（其余列表；`get_positions`/`get_position_details` 已有 `note` 字段并追加零行说明），不得无声冒充成功空页；`get_orders`/`get_trades`/`get_accounts` 带 `session` 时注记落 `meta.note` |
 
 > W-5 空页语义：历史查询（`get_bars`）零行改回 ① `empty`（不再 `ok=true` + `bars:[]` + `meta.note`）；账户域列表零行仍为正常空表 + 注记。旧 GET `/api/v1/kline`、`/api/v1/latest_bar` 已退役（路由不存在，显式 `source=auto` 不可达）；`get_bars` 的 `source` 参数已退役并拒 `malformed`。
@@ -167,8 +238,8 @@ schema 校验消费方：Python SDK 测试（`sdk/public/python` pytest 读本�
 `forbidden`；业务错误恒 HTTP 200 查 `error.code`。additive 输出：
 
 - `accounts[]`：`{id, type, label, enabled, ops[], ops_count}`，服务端按已验身份裁剪：
-  `readonly` 档恒空表（不见交易面）；`trade` 档仅启用账户；`admin` 档（含本地会话）全量
-  （含停用账户）。`ops` 词表 = `place_order` / `cancel_order` / `get_orders` /
+  `readonly` 档恒空表（不见交易面）；`trade` 档为启用账户与票面授权账户的交集；`admin` 档
+  （含本地会话）全量含停用账户。`ops` 词表 = `place_order` / `cancel_order` / `get_orders` /
   `get_order` / `get_order_by_client_id` / `get_trades` / `get_positions` /
   `get_position_details` / `get_accounts` / `get_account_instruments`，按当前档位经 authz
   分类表过滤（`place_order`/`cancel_order` 属 trade 以上）。
@@ -352,21 +423,47 @@ bar 帧（`fut.bar:<symbol>:<period>` 事件与历史查询 bar）的 `extra` �
 | `meta_missing` | 元数据缺失 | 200 |
 | `empty` | 三类空①：有该能力但上游无数据（区间无 tick/bar（含 `get_bars` 零历史行）、快照全缺席、栏目不存在/空、码表外符号、未知订单/幂等键）——`details` 必含 `channel`/`op`/关键参数（`symbol`/`symbols`/`get_bars` 另含 `period`/`begin_date`/`end_date`/`limit`/`order_id`/`client_order_id` 等）/ `reason`（`no_data`｜`not_in_universe`；快照另带 `missing_symbols`）。账户域合法零行列表（三类空③，如当日无委托/无成交/无持仓/零记录）不报 `empty`，保留 `ok=true` 空数组 + `note`（或 `meta.note`）显式注记 | 200（信封内） |
 | `confirmation_required` | L2 确认门 | 200 |
-| `rate_limited` | 限流（鉴权 → 权限档 → QPS 令牌桶 → 日配额，均在本软件内判定；超限 `details` 带 `limit_type`(qps/daily)、`op`、`class`、`retry_after`(秒)、`retry_after_ms`；日配额按 token × 北京自然日、计数落盘重启不清零） | 200 |
+| `rate_limited` | 限流（鉴权 → 权限档 → 登录门 → 通用限流 → `md:api` scope → 日配额先于滑窗 QPS，均在本软件内判定）：`limit_type` ∈ `qps`/`daily`/`quota_ledger`，`details` 必带 `scope:"market_data"`、`policy_version`、`limit_type`、`op`、`kind`、`channel?`、`retry_after_ms`、`retry_after`（秒）及 `limit`（qps）或 `day`/`day_limit`/`used`（daily；`quota_ledger` 不带 `used` 而带 `reason:"quota_ledger_unavailable"`，仍必带 `scope`）；并发刷新忙仅 `instruments_pq_refresh` 回 `{reason:"refresh_inflight",op}`（无 scope/limit_type/retry）。日配额按数据目录内平台账户 × 北京自然日计数，账本落盘重启不清零、同账户多票共享、跨数据目录独立（区别于通用防刷 QPS/日配额） | 200 |
 | `account_invalid` | 路由目标账户不存在 | 200 |
 | `trading_session_offline` | 交易会话未连接（账户网关非 `connected`，下单前置快速失败：不占幂等键/不扣风控预留/无 `order.gateway_reject` 审计） | 200 |
 | `unauthorized` | 缺 Token / Token 无效或已撤销 | **401** |
 | `forbidden` | 已认证但权限不足（readonly 触写） | **403** |
-| `unsupported` | 三类空②：目标行情通道未挂所请求能力（股票查询 `get_security_list`/`get_f10`/`get_finance`/`get_xdxr`/`get_bars`，明细 `get_detail` 的非 tick kind / 无能力通道 / 不支持的周期，快照 `get_snapshots`/`/api/v1/quote`/`/api/v1/latest_tick` 的 `get_snapshot`，订阅 `md_subscribe` 的 `subscribe_tick`，均按通道 ops 清单）；或交易账户通道不支持所请求的 `order_type`（`place_order` 前置拒 → `details` 带 `order_type`/`supported_order_types`，如 t2sdk 仅 gfd）；股票查询/get_bars message 以 `[unsupported]` 起头、suggestion 指向 `get_channel_caps`，快照/订阅面 message 为「行情通道 … 不支持 <op>」并 suggestion 列支持操作；行情面 details 恒带 `channel`/`op`/请求关键参数回显/`supported_ops`/`unsupported_ops`/`doc_ref`（`get_bars` 回显 `symbol`/`period`/`begin_date`/`end_date`/`limit`，`get_detail` 回显 `symbol`/`kind` 并带 `supported_kinds`，资料/宇宙查询回显 `symbol` 或筛选键，快照/订阅回显 `symbols`/`symbol`） | 200 |
-| `inconsistent` | 双侧一致性协议拒绝：`place_order` 无票/失效/过期/epoch 变/水位缺口，或 `sync_confirm` 水位不连续；`details` 带 `account`/`op`/`reason`/`client_order_id`/`query_cmd`（confirm 侧带 `session`），`suggestion` 指重同步 | 200 |
+| `unsupported` | 三类空②：目标行情通道未挂所请求能力（股票查询 `get_security_list`/`get_f10`/`get_finance`/`get_xdxr`/`get_bars`，明细 `get_detail` 的非 tick kind / 无能力通道 / 不支持的周期，快照 `get_snapshots`/`/api/v1/quote`/`/api/v1/latest_tick` 的 `get_snapshots`，订阅 `md_subscribe` 的 `subscribe_tick`，均按通道 ops 清单）；或交易账户通道不支持所请求的 `order_type`（`place_order` 前置拒 → `details` 带 `order_type`/`supported_order_types`，如 t2sdk 仅 gfd）；服务端 message 为纯业务文案（不手写 `[unsupported]`/`[unavailable]` 前缀，SDK `CommandError` 的 `str(e)` 统一只带一个 `[{code}] ` 词头；`[need_login]`/`[scope_denied]` 闸门 token 保留），suggestion 指向 `get_channel_caps` 或列支持操作；行情面 details 恒带短三段 `channel`/真实命令名 `op`/请求关键参数回显/`supported_ops`/`unsupported_ops`/`doc_ref`（`get_bars` 回显 `symbol`/`period`/`begin_date`/`end_date`/`limit`，`get_detail` 回显 `symbol`/`kind` 并带 `supported_kinds`，资料/宇宙查询回显 `symbol` 或筛选键，快照/订阅回显 `symbols`/`symbol`） | 200 |
+| `inconsistent` | 双侧一致性协议拒绝：`place_order` 无票/失效/过期/epoch 变/水位缺口，或 `sync_confirm` 水位不连续；`details` 带 `account`/`op`/`reason`/`client_order_id`/`query_cmd`（confirm 侧带 `session`），`suggestion` 指重同步；另 `auth_logout` 三败亦回本码（固定文案 + suggestion，**无 `data`/`details`**，见上节） | 200 |
+| `subscription_limit` | 订阅品种数超上限（容量上限非时间限流，须先退订释放名额后重试，不可按 `retry_after` 自动重试）；`details` 精确 `{scope,policy_version,limit_type:"subscription",limit,used_symbols,requested_new_symbols,channel?,op?}`，**不带** `retry_after_ms`/`retry_after`/`kind` | 200 |
 | `unknown` | 上游新增码兜底 | 200 |
+
+#### 错误 `details` 逐键表（MD-W2 / R10 实测固化；additive，无则不带 `details` 键）
+
+> 由 `fixtures/contract/strategy-api-cases.json` 的 `rsp_error_details_samples`（14 条）与
+> `strategy_api_contract_cases` 的 `expect_details_keys_exact` 精确键断言固化；`?` = 可选键。
+
+| 码位 / 场景 | details 键（精确） | 要点 |
+|---|---|---|
+| `unauthorized`（缺/坏凭证） | 无（缺省） | message「Token 无效或已撤销」，不含 `[need_login]` |
+| `unauthorized`（锁定态登录门） | `reason:"need_login"`、`scope?:"market_data"` | message `[need_login] 请先登录 PowerQuant`；行情命令带 `scope` |
+| `forbidden`（`md:api` scope 拒绝） | `reason:"scope_denied"`、`scope:"md:api"`、`channel?`、`op` | message `[scope_denied]` 起头 |
+| `forbidden`（permit_required） | `reason`、`scope` | — |
+| `forbidden`（permit_mismatch） | `reason`、`scope`、`op`、`channel`、`kind` | — |
+| `unreachable`（策略不可用） | `scope`、`reason:"policy_unavailable"`、`op`、`channel?` | 查询口 `get_md_permission_policy` 不带 `channel`；带渠道操作带 `channel` |
+| `policy_changed` / `reservation_expired` | `reason`、`scope`、`op`、`channel?` | 须重新取策略/预留 |
+| `second_writer` | `reason`、`scope` | 仅两键 |
+| `rate_limited`（`limit_type:"qps"`） | `scope`、`policy_version`、`limit_type`、`limit`、`op`、`kind`、`channel?`、`retry_after_ms`、`retry_after` | 无 `used`/`reason`/`day` |
+| `rate_limited`（`limit_type:"daily"`） | `scope`、`policy_version`、`limit_type`、`day`、`day_limit`、`used`、`op`、`kind`、`channel?`、`retry_after_ms`、`retry_after` | 无 `limit`/`reason` |
+| `rate_limited`（`limit_type:"quota_ledger"`） | `scope`、`policy_version`、`limit_type`、`reason:"quota_ledger_unavailable"`、`day`、`day_limit`、`op`、`kind`、`channel?`、`retry_after_ms`、`retry_after` | 必带 `scope`，无 `used` |
+| `rate_limited`（并发刷新忙） | `reason:"refresh_inflight"`、`op` | 仅两键；仅 `instruments_pq_refresh`（强制 pq 刷新），无 `scope`/`limit_type`/`retry_after*` |
+| `subscription_limit` | `scope`、`policy_version`、`limit_type:"subscription"`、`limit`、`used_symbols`、`requested_new_symbols`、`channel?`、`op?` | 无 `kind`/`retry_after_ms`/`retry_after` |
+| `empty` | `channel`（或 `account`）、`op`、关键参数、`reason`（`no_data`/`not_in_universe`），快照另带 `missing_symbols` | 三类空① |
+| `unsupported` | `channel`、`op`、请求参数回显、`supported_ops`、`unsupported_ops`、`doc_ref` | 三类空② |
+| `inconsistent` | 下单侧 `account`、`op`、`reason`、`client_order_id`、`query_cmd`；confirm 侧 `session`、`reason`；`auth_logout` 三败无 `details` | — |
 
 ### Token 与鉴权
 
 - 身份 = token `id`（创建后不可改；`name` 仅展示可改）；权限三档
   `readonly` / `trade` / `admin`（`admin ⊇ trade ⊇ readonly`，新建缺省 `readonly`）。
-- 命令：`token_create{id,name?,permission?,token?}`、`get_tokens{}`、
-  `token_update{id,name?,permission?,token?}`、`token_secret_get{id}`
+- 命令：`token_create{id,name?,permission?,token?,accounts?}`、`get_tokens{}`、
+  `token_update{id,name?,permission?,token?,accounts?}`、`token_secret_get{id}`；
+  `accounts?: string[]` 绑定授权交易账户，省略不动、空集清除，禁止默认全开
   （**唯一明文出声面**，admin 级）、`token_revoke{id}`、`token_delete{id}`（物理删除不留墓碑）；`get_token_plain` 已退役。
 - 保留行：`admin` = 锁定哨兵（不可用作凭证、不可查看 secret、不可管理/删除）；
   `default` = 受保护行（不可删，可改名/权限/密钥）。`token_revoke` = 撤销并留墓碑

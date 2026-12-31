@@ -48,6 +48,20 @@ flowchart LR
 | 心跳 | 服务端心跳帧自动忽略；入站帧静默超时判死重连（缺省 30s，可关） |
 | 行情路由 / 历史源 | 策略类属性 `channel`（三段 gateway id，如 `md:ctp:default`；行情订阅必填，缺失本地拒）；历史查询 `source` 透传；bar 的 `extra.src` 原样透传供核验 |
 
+### 查询与订阅的常见坑（empty / unsupported / 毫秒时间戳）
+
+- **零数据不是空列表**：`get_bars` / `get_snapshots` 零数据抛 `CommandError(code="empty")`（TS 同名 `CommandError`，`e.code === "empty"`），不会返回 `bars=[]`；通道不支持抛 `UnsupportedFeature`（Python 与 TS 的 `UnsupportedFeature(Error)` 均继承自 `CommandError`）。只捕获 `UnsupportedFeature` 会漏掉 `empty`，请捕获 `CommandError` 后按 `code`（`empty` / `unsupported`）分支处理。
+- **`begin_date` / `end_date`（TS `beginDate` / `endDate`）只收非负 epoch 毫秒整数**：例如 `1796083200000`（2026-12-01 00:00:00 UTC）至 `1798502400000`（2026-12-29 00:00:00 UTC），传 ISO 日期字符串抛参数错误（Python `ValueError` / TS `PQError`），不做隐式时区解析。
+- **先连接再订阅（Python）**：未 `await connect(...)` 直接 `subscribe()` 抛 `ConnectionError`（`WS 未连接`）。纯 REST 查询或稍后动态订阅可先 `await client.connect()` / `connect([])`（双端一致：只建 WS 发 `hello`，不发空 `subscribe`），再 `await client.subscribe(topics)`；手动 `subscribe()` 被拒保留原已确认 `topics`/`filter`/`channel`，重连只重发已确认集合；正常 `await close()` 不会触发重连或刷 `连接中断` 告警。
+
+### 行情权限与登录门（R10，additive）
+
+- **登录门默认锁**：桌面端未登录平台时仅七项白名单可达，其余命令回 `[need_login]`（WS 1008 `need_login`）；SDK 抛 `GateDenied`（保留 `reason`）并停止自动重连，不循环扫码、不自动重放；Python 已知 WS 握手 401/403 优先归闸（REST 探活只补信息，失败不遮蔽），握手不可读时探活 401/403 才归闸。重启桌面不恢复登录，须重新授权。
+- **权限策略查询**：新增 `get_md_permission_policy()` / `getMdPermissionPolicy()`（严格空 params，13 键应答：`policy` 非 `null`、`pending` 可空或同形、`source` 仅 `server`/`cache`/`default`、容忍 `qps_burst` 与未知扩展；缺键/错型抛 `ProtocolError`；无策略回 `unreachable` + `details.reason="policy_unavailable"`；查询本身不设 `md:api` 门，`scope_denied` 由行情命令触发）。
+- **订阅上限与拒绝**：新错误码 `subscription_limit` → `SubscriptionLimitError`（容量上限，非时间限流；属性 `limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version`；不自动重放）。手动 `subscribe()` 被拒保留原已确认 `topics`/`filter`/`channel`，重连只重发已确认集合。
+- **历史只取 final**：`get_bars`/`getBars` 不返回 forming bar（桌面默认 `include_forming=false`，SDK 不暴露）；零根三态 `timeout`/`empty`/`unreachable`。
+- **兼容**：旧客户端遇新码 `subscription_limit` 仍按 `CommandError` 失败并忽略新应答键；新 SDK 调旧桌面端缺命令回 `malformed`「未知命令」原样透传（双端一致）、信封 `v` 非 1 拒绝且不重发、空授权 `discover()` 原样保留；旧长通道名输入兼容、输出规范短三段；`connect()` 空 `topics` 只建 WS 不发空 `subscribe`（双端一致）。跨版本真实旧包未实跑，矩阵详见 [`docs/versioning.md`](docs/versioning.md)（标注未确认）。
+
 ## 安装
 
 **Python**（包名 `powerquant`，Python ≥ 3.10，运行时依赖仅 `websockets` + `httpx`）：
@@ -144,6 +158,11 @@ await client.close();
 
 > Node 18/20 没有全局 `WebSocket`：装 `ws` 并注入工厂（Node ≥ 22 与浏览器无需），见 [`ts/README.md`](ts/README.md)。
 
+### 多源行情与只读监控
+
+- 多源并行：Python `watch_market(topics, on_event, channel=...)` / TS `watchMarket(topics, onEvent, channel)` 返回独立 `MarketWatch`（独立 WS 会话、独立序号与 `gap_count`，逐路重连，`watch.close()` 互不影响；原 `subscribe` 整体替换语义不变）。
+- 只读监控：用 `get_accounts`/`get_positions`/`get_orders` 与 `get_trader_status()`/`getTraderStatus()`、`get_risk_status()`/`getRiskStatus()` 取快照，再接带 `account` 过滤的带序号事件流；交易规则经 `discover()` 的 `accounts[].trading_rules`（`TradingRules`）读取。详见 [`python/docs/api.md`](python/docs/api.md) 与 [`ts/README.md`](ts/README.md)。
+
 ## 下载桌面端
 
 > **PowerQuant 桌面端是 SDK 接入的服务端：闭源、免费提供。** 它负责连接期货公司柜台与行情源，并在本机开放 REST + WebSocket API（鉴权恒开）。
@@ -176,3 +195,8 @@ await client.close();
 - 以 MIT 许可开源，见 [`LICENSE`](LICENSE)；版本历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 欢迎 issue 与 PR；参与前请读 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)，安全报告见 [`SECURITY.md`](SECURITY.md)，支持渠道见 [`SUPPORT.md`](SUPPORT.md)。
 - 契约（命令 / topic / 字段）改动须服务端、两套 SDK、契约文档同波同步，详见 [`docs/versioning.md`](docs/versioning.md)。
+
+## 跨仓契约校验
+
+发布前在 SDK 仓库运行 `python ops/check_desktop_contract.py ../powerquant-desktop`，末尾参数为对应的桌面源码目录。
+检查 OpenAPI、AsyncAPI、全部 JSON Schema 和共用策略测试向量，缺失或内容不一致时返回非零退出码。

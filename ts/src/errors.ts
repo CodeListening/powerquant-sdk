@@ -121,8 +121,14 @@ export class UnknownOutcomeError extends PQError {
 /** 一致性守卫拒绝（缺口补发 / full_resync 未校准）。 */
 export class InconsistentStateError extends PQError {}
 
-/** 身份闸拒绝（HTTP 401/403）；继承 CommandError，payload 字段与其余命令错误一致。 */
+/** 身份闸拒绝（HTTP 401/403）；继承 CommandError，payload 字段与其余命令错误一致。
+ *
+ * `details` 原样保留（含 `reason`：`need_login` / `scope_denied` / `policy_unavailable` 等），
+ * `reason` 属性便捷取 `details.reason`。403 `scope_denied` 属权限/权益问题，调用方不应循环重扫登录二维码。
+ */
 export class GateDeniedError extends CommandError {
+  readonly reason: string | null;
+
   constructor(
     code: string,
     message: string,
@@ -130,6 +136,37 @@ export class GateDeniedError extends CommandError {
     suggestion: string | null = null,
   ) {
     super(code, message, null, details, suggestion);
+    this.reason = details && typeof details.reason === "string" ? details.reason : null;
+  }
+}
+
+/** 订阅品种数超上限（code == "subscription_limit"）。
+ *
+ * 容量上限非时间限流：须先退订释放名额后重试，不可按 `retry_after` 自动重试。
+ * `details` 精确键：`scope` / `policy_version` / `limit_type:"subscription"` / `limit` /
+ * `used_symbols` / `requested_new_symbols` / `channel?` / `op?`（无 `kind` 与 `retry_after*`）。
+ */
+export class SubscriptionLimitError extends CommandError {
+  readonly limitType: string | null;
+  readonly limit: number | null;
+  readonly usedSymbols: number | null;
+  readonly requestedNewSymbols: number | null;
+  readonly policyVersion: number | null;
+
+  constructor(
+    code: string,
+    message: string,
+    cmd: string | null = null,
+    details: Json | null = null,
+    suggestion: string | null = null,
+  ) {
+    super(code, message, cmd, details, suggestion);
+    const d = details ?? {};
+    this.limitType = typeof d.limit_type === "string" ? d.limit_type : null;
+    this.limit = typeof d.limit === "number" ? d.limit : null;
+    this.usedSymbols = typeof d.used_symbols === "number" ? d.used_symbols : null;
+    this.requestedNewSymbols = typeof d.requested_new_symbols === "number" ? d.requested_new_symbols : null;
+    this.policyVersion = typeof d.policy_version === "number" ? d.policy_version : null;
   }
 }
 

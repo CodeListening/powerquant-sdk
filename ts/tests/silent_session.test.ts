@@ -85,6 +85,7 @@ test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复�
   const snapshots: import("../src/models.js").ResyncResult[] = [];
   client.addResyncHandler((s) => { snapshots.push(s); });
   await client.connect(["order:*"]);
+  await client.subscribe(["fut.tick:*"], null, "md:ctp:default");
   const ws = wsList[0];
 
   ws.emit(channelFrame("channel_stopped"));
@@ -117,6 +118,7 @@ test("channel_stopped → 静默仅心跳；channel_resumed → 校准后恢复�
 test("登录登出循环下 WS 不断、静默可反复切换", async () => {
   const { client, wsList } = wsClient({ token: "t1" });
   await client.connect(["order:*"]);
+  await client.subscribe(["fut.tick:*"], null, "md:ctp:default");
   const ws = wsList[0];
   for (let i = 0; i < 3; i += 1) {
     ws.emit(channelFrame("channel_stopped"));

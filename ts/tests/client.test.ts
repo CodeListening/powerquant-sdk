@@ -6,8 +6,8 @@ import {
 } from "../src/client.js";
 import {
   ChannelRequiredError, CommandError, GateDeniedError, InconsistentStateError,
-  PlaceOrderError, PlaceOrderInconsistentError, PQError, SyncInconsistentError,
-  ProtocolError, UnknownOutcomeError, UnsupportedFeatureError, type Json,
+  PlaceOrderError, PlaceOrderInconsistentError, PQError, SubscriptionLimitError,
+  SyncInconsistentError, ProtocolError, UnknownOutcomeError, UnsupportedFeatureError, type Json,
 } from "../src/errors.js";
 import { Strategy } from "../src/strategy.js";
 import type { ResyncResult } from "../src/models.js";
@@ -1533,9 +1533,10 @@ test("unsubscribe() 无参：显式发送当前全部 topics 并清空本地状�
 
 let s4CapsRows: Json[] = [
   {
-    gateway: "stock-local1:default", id: "md:stock-local1:default", channel: "default", type: "stock-local1",
+    gateway: "stock-local1:default", id: "md:stock1:default", channel: "default", type: "stock-local1",
     connected: true, domains: ["market_data", "history", "universe", "company_info", "finance"],
-    commands: ["md_subscribe", "get_bars", "get_security_list", "get_f10", "get_finance", "get_xdxr"],
+    ops: ["subscribe_tick", "get_snapshots", "get_bars", "get_instruments", "get_f10", "get_finance", "get_xdxr"],
+    commands: ["md_subscribe", "get_snapshots", "get_bars", "get_security_list", "get_f10", "get_finance", "get_xdxr"],
   },
 ];
 let s4Unsupported = new Set<string>();
@@ -1548,7 +1549,7 @@ function s4Handler(c: FetchCall): Response {
   const cmd = String(bodyOf(c).cmd);
   const params = paramsOf(c);
   if (s4Unsupported.has(cmd)) {
-    return errRsp("unsupported", `[unsupported] 通道 "${params.channel ?? "push"}" 不支持 ${cmd}`, cmd);
+    return errRsp("unsupported", `通道 "${params.channel ?? "push"}" 不支持 ${cmd}`, cmd);
   }
   if (s4OldServer && S4_CMDS.has(cmd)) return errRsp("malformed", `未知命令 ${cmd}`, cmd);
   const symbol = String(params.symbol ?? "");
@@ -1669,7 +1670,7 @@ test("S4 七方法请求形状：cmd 名、params 键、channel 显式携带", a
   });
 
   const d7 = await client.getChannelCaps({ channel: C1 });
-  assert.equal((d7.channels as Json[])[0].id, C1);
+  assert.equal((d7.channels as Json[])[0].id, "md:stock1:default");
   assert.deepEqual(paramsOf(last("get_channel_caps")), { channel: C1 });
   client.close();
 });
@@ -1747,7 +1748,7 @@ test("S4 caps 忠实直通（无缓存）；unsupported 映射 UnsupportedFeatur
     (e: unknown) =>
       e instanceof UnsupportedFeatureError &&
       e.code === "unsupported" &&
-      e.message === '[unsupported] 通道 "md:stock-local2:push" 不支持 get_f10',
+      e.message === '通道 "md:stock-local2:push" 不支持 get_f10',
   );
   client.close();
 
@@ -1775,6 +1776,53 @@ test("S4 caps 忠实直通（无缓存）；unsupported 映射 UnsupportedFeatur
   old.close();
 });
 
+test("MD-S1：短三段出参 / get_snapshots 词表 / doc_ref 锚点 / 旧入参兼容原样透传", async () => {
+  s4CapsRows = [s4CapsRows[0]]; s4Unsupported = new Set(); s4OldServer = false;
+  const { client, calls } = makeClient(s4Handler);
+  const row = ((await client.getChannelCaps()).channels as Json[])[0];
+  assert.equal(row.id, "md:stock1:default");
+  const ops = row.ops as string[];
+  assert.ok(ops.includes("get_snapshots") && !ops.includes("get_snapshot"));
+  assert.deepEqual(row.commands, ops.map((op) =>
+    op === "subscribe_tick" ? "md_subscribe" : op === "get_instruments" ? "get_security_list" : op,
+  ));
+  for (const ch of ["ctp:default", "md:stock-local1:default"]) {
+    await client.getSnapshots(["600519.SH"], { channel: ch });
+    assert.equal(paramsOf(calls.at(-1)!).channel, ch);
+  }
+  client.close();
+
+  const handler = (c: FetchCall): Response => {
+    const cmd = String(bodyOf(c).cmd);
+    if (cmd === "get_bars") return okRsp({
+      symbol: "600519.SH", period: "D1", bars: [],
+      meta: { source: "server", remote: "md:stock1:default", gaps: [] },
+    }, cmd);
+    return jsonRsp({
+      v: 1, ok: false, cmd,
+      error: {
+        code: "unsupported",
+        message: '通道 "md:stock1:default" 不支持 get_security_list',
+        details: {
+          channel: "md:stock1:default", op: "get_security_list",
+          doc_ref: "resources/channel_ops_doc.json#get_instruments",
+        },
+      },
+    });
+  };
+  const { client: c2 } = makeClient(handler);
+  const bars = await c2.getBars("600519.SH", "D1", { channel: "md:stock1:default" });
+  assert.equal((bars.meta as Json).remote, "md:stock1:default");
+  await assert.rejects(
+    () => c2.getInstruments({ channel: "md:stock1:default" }),
+    (e: unknown) =>
+      e instanceof UnsupportedFeatureError && e.code === "unsupported" &&
+      e.message === '通道 "md:stock1:default" 不支持 get_security_list' &&
+      String((e.details as Json).doc_ref).endsWith("#get_instruments"),
+  );
+  c2.close();
+});
+
 test("getDetail：参数拼装 / channel 必填 / Unsupported+Empty 透传 / 未知命令 malformed 透传", async () => {
   const detailHandler = (opts: { old?: boolean } = {}) => (c: FetchCall): Response => {
     const cmd = String(bodyOf(c).cmd);
@@ -1786,10 +1834,11 @@ test("getDetail：参数拼装 / channel 必填 / Unsupported+Empty 透传 / 未
           v: 1, ok: false, cmd,
           error: {
             code: "unsupported",
-            message: `[unsupported] 通道 ${String(p.channel)} 不支持 get_detail kind=${JSON.stringify(p.kind)}`,
+            message: `通道 md:stock4:default 不支持 get_detail kind=${JSON.stringify(p.kind)}`,
             suggestion: "支持的 kind: tick",
             details: {
-              channel: p.channel, op: "get_detail", kind: p.kind,
+              channel: "md:stock4:default", op: "get_detail", kind: p.kind,
+              doc_ref: "resources/channel_ops_doc.json#get_detail",
               supported_kinds: ["tick"], symbol: p.symbol,
             },
           },
@@ -1842,7 +1891,8 @@ test("getDetail：参数拼装 / channel 必填 / Unsupported+Empty 透传 / 未
       e.suggestion === "支持的 kind: tick" &&
       (e.details as Json).kind === "minute" &&
       (e.details as Json).supported_kinds instanceof Array &&
-      ((e.details as Json).supported_kinds as string[])[0] === "tick",
+      ((e.details as Json).supported_kinds as string[])[0] === "tick" &&
+      String((e.details as Json).doc_ref).endsWith("#get_detail"),
   );
   await assert.rejects(
     () => client.getDetail("000000.SH", "tick", { channel: C }),
@@ -2302,7 +2352,11 @@ test("discover：GET /api/v1/discover 严格 DTO（缺必填/错型抛 ProtocolE
     },
     trade: {
       count: 1, channels: [fullDiscCh()], permissions: { ...pRead, permission: "trade" },
-      accounts: [{ id: "td:ctp:set1", type: "ctp", label: "set1", enabled: true, ops: ["place_order"], ops_count: 1 }],
+      accounts: [{
+        id: "td:ctp:set1", type: "ctp", label: "set1", enabled: true, ops: ["place_order"], ops_count: 1,
+        account_id: "binding1", status: "connected",
+        trading_rules: { order_types: ["gfd"], offset_required: true, quantity_unit: "lot", simulation: false },
+      }],
     },
     admin: {
       count: 1, channels: [fullDiscCh()], permissions: pAdmin,
@@ -2320,6 +2374,10 @@ test("discover：GET /api/v1/discover 严格 DTO（缺必填/错型抛 ProtocolE
     if (c.url.includes("/api/v1/discover")) {
       if (badEnvelope === "malformed") return errRsp("malformed", "未知命令 discover", "discover");
       if (badEnvelope === "unsupported") return errRsp("unsupported", "发现能力未开放", "discover");
+      if (mode === "badRules") {
+        const account = (tiers.trade.accounts as Json[])[0];
+        return okRsp({ ...tiers.trade, accounts: [{ ...account, trading_rules: { simulation: "false" } }] }, "discover");
+      }
       if (mode === "bare") return okRsp({ count: 0, channels: [] }, "discover");
       if (mode === "empty") return okRsp({}, "discover");
       if (mode === "leakAccounts") return okRsp({ ...tiers.readonly, accounts: [{ id: "leak-probe" }] }, "discover");
@@ -2343,7 +2401,7 @@ test("discover：GET /api/v1/discover 严格 DTO（缺必填/错型抛 ProtocolE
   }
   assert.equal((await client.discover()).channels.length, 0); // legalEmpty 零通道合法，不与残缺混淆
 
-  for (const bad of ["bare", "empty", "leakAccounts", "partialCh"]) {
+  for (const bad of ["bare", "empty", "leakAccounts", "partialCh", "badRules"]) {
     mode = bad;
     await assert.rejects(
       () => client.discover(),
@@ -2385,3 +2443,438 @@ test("W-7：账户列表响应缺列表键或行缺 canonical 必填键抛 Proto
   await assert.rejects(() => client.getAccountInstruments("acct1", "ctp"), ProtocolError);
   client.close();
 });
+
+test("watchMarket 独立序号、单路重连、回调隔离和关闭", async () => {
+  const sockets: FakeWS[] = [];
+  const { client, calls } = makeClient(handler(), {
+    webSocketFactory(url, protocols) {
+      const ws = new FakeWS(url, protocols);
+      sockets.push(ws);
+      ws.autoReply = cmd => cmd === "subscribe" && sockets.length === 4
+        ? { gap: { advice: "full_resync", server_final_seq: 8 } } : {};
+      return ws as unknown as WebSocket;
+    },
+  });
+  try {
+    await assert.rejects(() => client.watchMarket(["*"], () => {}, "md:ctp:default"), PQError);
+    await assert.rejects(() => client.watchMarket(["order:*"], () => {}, "md:ctp:default"), PQError);
+    await assert.rejects(() => client.watchMarket(["fut.tick:*"], () => {}, "td:ctp:default"), PQError);
+    await assert.rejects(() => client.watchMarket([], () => {}, "md:ctp:default"), PQError);
+    await client.connect(["order:*"]);
+    const stock = await client.watchMarket(["stock.tick:*"], () => {}, "md:qmt:default");
+    const events: number[] = [];
+    const fut = await client.watchMarket(["fut.tick:*"], ev => { events.push(ev.seq); }, "md:ctp:default");
+    const params = (i: number) => sockets[i].lastReq().params as Json;
+    assert.equal(new Set(sockets.map((_, i) => params(i).session)).size, 3);
+    assert.equal(params(1).channel, stock.channel);
+    sockets[2].emit({ v: 1, type: "event", topic: "order:x", ts: 1, seq: 1, data: {} });
+    sockets[2].emit({ v: 1, type: "event", topic: "fut.tick:x", ts: 2, seq: 2, data: {} });
+    assert.deepEqual(events, [2]);
+    assert.equal(fut.lastSeq, 2);
+    sockets[2].close();
+    for (let i = 0; !fut.gapCount && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fut.gapCount, 1);
+    assert.equal(params(3).session, params(2).session);
+    assert.equal(params(3).last_seq, 2);
+    assert.equal(params(3).channel, fut.channel);
+    assert.equal(fut.lastSeq, 8);
+    assert.equal(stock.lastSeq, 0);
+    assert.equal(client.lastSeq, 0);
+    assert.equal(calls.length, 0);
+    await fut.close();
+    await fut.close();
+    assert.ok(stock.connected && fut.closed && client.consistent);
+    await client.close();
+    assert.ok(stock.closed && sockets.every(ws => ws.closed));
+    await assert.rejects(() => client.watchMarket(["fut.tick:*"], () => {}, "md:ctp:default"), PQError);
+  } finally {
+    await client.close();
+  }
+});
+
+test("只读监控命令校验状态响应", async () => {
+  const { client } = makeClient(handler({
+    get_trader_status: okRsp({ gateways: [] }),
+    get_risk_status: okRsp({ kill_latched: false }),
+  }));
+  assert.deepEqual(await client.getTraderStatus(), { gateways: [] });
+  assert.deepEqual(await client.getRiskStatus(), { kill_latched: false });
+  const bad = makeClient().client;
+  await assert.rejects(() => bad.getTraderStatus(), ProtocolError);
+  await assert.rejects(() => bad.getRiskStatus(), ProtocolError);
+});
+
+// ------------------------------------------------------------ R10 行情权限 / 登录门 / 订阅上限
+
+const r10Sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function r10PolicyView(over: Json = {}): Json {
+  return {
+    policy: {
+      policy_version: 3, qps_per_sec: 20, daily_limit: 50000,
+      subscription_symbol_limit: 50, effective_at_ms: 1765500000000,
+    },
+    pending: null,
+    source: "server",
+    policy_version: 3,
+    qps_per_sec: 20,
+    day: "20261229",
+    day_used: 120,
+    day_limit: 50000,
+    subscription_symbol_limit: 50,
+    used_symbols: 12,
+    last_fetch_ms: 1765500009000,
+    last_fetch_ok: true,
+    last_reject_reason: null,
+    ...over,
+  };
+}
+
+test("R10 getMdPermissionPolicy：13 键严格 DTO / 缺键错型 ProtocolError / 不重放", async () => {
+  const m = makeClient(handler({
+    get_md_permission_policy: okRsp(r10PolicyView(), "get_md_permission_policy"),
+  }));
+  const view = await m.client.getMdPermissionPolicy();
+  assert.equal(Object.keys(view).length, 13);
+  assert.equal((view.policy as unknown as Json).subscription_symbol_limit, 50);
+  assert.equal(view.pending, null);
+  assert.equal(view.used_symbols, 12);
+  const reqs = m.calls.filter((c) => bodyOf(c).cmd === "get_md_permission_policy");
+  assert.equal(reqs.length, 1);
+  assert.deepEqual(paramsOf(reqs[0]), {});
+  m.client.close();
+
+  // pending 为 5 键对象合法（policy 仍须非 null）
+  const pending = {
+    policy_version: 4, qps_per_sec: 40, daily_limit: 60000,
+    subscription_symbol_limit: 60, effective_at_ms: 1765500900000,
+  };
+  const m2 = makeClient(handler({
+    get_md_permission_policy: okRsp(r10PolicyView({ pending }), "get_md_permission_policy"),
+  }));
+  const v2 = await m2.client.getMdPermissionPolicy();
+  assert.equal((v2.policy as unknown as Json).policy_version, 3);
+  assert.equal((v2.pending as unknown as Json).policy_version, 4);
+  m2.client.close();
+
+  // 严格 DTO：source 仅三值、容忍旧 qps_burst 与未知扩展（原样保留）、P 投影五键
+  for (const src of ["server", "cache", "default"]) {
+    const ms = makeClient(handler({
+      get_md_permission_policy: okRsp(r10PolicyView({ source: src }), "get_md_permission_policy"),
+    }));
+    assert.equal((await ms.client.getMdPermissionPolicy()).source, src);
+    ms.client.close();
+  }
+  {
+    const basePolicy = r10PolicyView().policy as Json;
+    const legacy = { ...basePolicy, qps_burst: 5, future_field: { v: 1 } };
+    const ml = makeClient(handler({
+      get_md_permission_policy: okRsp(
+        r10PolicyView({ policy: legacy, pending: legacy }), "get_md_permission_policy",
+      ),
+    }));
+    const vl = await ml.client.getMdPermissionPolicy();
+    assert.equal((vl.policy as unknown as Json).qps_burst, 5);
+    assert.deepEqual((vl.policy as unknown as Json).future_field, { v: 1 });
+    assert.equal((vl.pending as unknown as Json).qps_burst, 5);
+    ml.client.close();
+  }
+  {
+    const keys = Object.keys(r10PolicyView().policy as Json);
+    assert.equal(keys.length, 5);
+    assert.deepEqual(keys, [
+      "policy_version", "qps_per_sec", "daily_limit",
+      "subscription_symbol_limit", "effective_at_ms",
+    ]);
+  }
+
+  const base = r10PolicyView();
+  const badCases: Json[] = [
+    Object.fromEntries(Object.entries(base).filter(([k]) => k !== "policy")),
+    Object.fromEntries(Object.entries(base).filter(([k]) => k !== "pending")),
+    r10PolicyView({ day_limit: "50000" }),
+    r10PolicyView({ policy: null }),
+    r10PolicyView({ policy: [1, 2, 3] }),
+    r10PolicyView({ policy: { policy_version: 3, qps_per_sec: 20 } }),
+    r10PolicyView({ policy: { policy_version: "3", qps_per_sec: 20, daily_limit: 1, subscription_symbol_limit: 1, effective_at_ms: 0 } }),
+    r10PolicyView({ pending: { policy_version: 4, qps_per_sec: 40 } }),
+    r10PolicyView({ pending: "none" }),
+    r10PolicyView({ source: "policy_file" }),
+    r10PolicyView({ source: null }),
+    r10PolicyView({ source: 1 }),
+    r10PolicyView({ last_fetch_ok: "yes" }),
+    r10PolicyView({ used_symbols: [1, 2] }),
+  ];
+  for (const bad of badCases) {
+    const mb = makeClient(handler({
+      get_md_permission_policy: okRsp(bad, "get_md_permission_policy"),
+    }));
+    await assert.rejects(
+      () => mb.client.getMdPermissionPolicy(),
+      (e: unknown) => e instanceof ProtocolError && e.code === "protocol_error" &&
+        e.cmd === "get_md_permission_policy",
+    );
+    assert.equal(mb.calls.filter((c) => bodyOf(c).cmd === "get_md_permission_policy").length, 1);
+    mb.client.close();
+  }
+});
+
+test("R10 getMdPermissionPolicy：policy_unavailable details 透传 / 401 need_login / 403 scope_denied", async () => {
+  const details = {
+    scope: "market_data", reason: "policy_unavailable", op: "get_md_permission_policy",
+  };
+  const unavailable = makeClient(handler({
+    get_md_permission_policy: jsonRsp({
+      v: 1, type: "rsp", req_id: "", cmd: "get_md_permission_policy", ok: false,
+      error: {
+        code: "unreachable", message: "无可用行情权限策略", details,
+        suggestion: "请稍后重试或检查策略下发",
+      },
+    }),
+  }));
+  await assert.rejects(
+    () => unavailable.client.getMdPermissionPolicy(),
+    (e: unknown) => e instanceof CommandError && !(e instanceof UnsupportedFeatureError) &&
+      !(e instanceof SubscriptionLimitError) && e.code === "unreachable" &&
+      e.cmd === "get_md_permission_policy" &&
+      JSON.stringify(e.details) === JSON.stringify(details) &&
+      e.suggestion === "请稍后重试或检查策略下发",
+  );
+  assert.equal(
+    unavailable.calls.filter((c) => bodyOf(c).cmd === "get_md_permission_policy").length, 1,
+  );
+  unavailable.client.close();
+
+  const m401 = makeClient(handler({
+    get_md_permission_policy: jsonRsp({
+      v: 1, ok: false, cmd: "get_md_permission_policy",
+      error: {
+        code: "unauthorized", message: "[need_login] 请先登录 PowerQuant",
+        details: { reason: "need_login" }, suggestion: "请先扫码登录 PowerQuant 账号",
+      },
+    }, 401),
+  }));
+  await assert.rejects(
+    () => m401.client.getMdPermissionPolicy(),
+    (e: unknown) => e instanceof GateDeniedError && e.code === "unauthorized" &&
+      e.reason === "need_login" &&
+      (e.details as Json).reason === "need_login" &&
+      e.suggestion === "请先扫码登录 PowerQuant 账号",
+  );
+  await r10Sleep(60);
+  assert.equal(m401.calls.filter((c) => bodyOf(c).cmd === "get_md_permission_policy").length, 1);
+  m401.client.close();
+  // 403 scope_denied 由真实行情命令覆盖（见 R13 测试）；策略查询本身不设 md:api 门
+});
+
+test("R10 subscription_limit → SubscriptionLimitError 字段/details 保留且不自动重放", async () => {
+  const error = {
+    code: "subscription_limit", message: "[subscription_limit] 订阅品种数超上限",
+    details: {
+      scope: "market_data", policy_version: 3, limit_type: "subscription", limit: 50,
+      used_symbols: 49, requested_new_symbols: 2,
+      channel: "md:stock-local1:default", op: "md_subscribe",
+    },
+    suggestion: "请先退订不再需要的合约",
+  };
+  const { client, calls } = makeClient(handler({
+    md_subscribe: jsonRsp({
+      v: 1, type: "rsp", req_id: "", cmd: "md_subscribe", ok: false, error,
+    }),
+  }));
+  await assert.rejects(
+    () => client.ensureMdSubscribed(["600519.SH", "000001.SZ"], { channel: "md:stock-local1:default" }),
+    (e: unknown) => e instanceof SubscriptionLimitError && e instanceof CommandError &&
+      !(e instanceof UnsupportedFeatureError) &&
+      e.code === "subscription_limit" && e.cmd === "md_subscribe" &&
+      e.limitType === "subscription" && e.limit === 50 && e.usedSymbols === 49 &&
+      e.requestedNewSymbols === 2 && e.policyVersion === 3 &&
+      (e.details as Json).scope === "market_data" &&
+      e.suggestion === "请先退订不再需要的合约",
+  );
+  assert.equal(calls.filter((c) => bodyOf(c).cmd === "md_subscribe").length, 1);
+  await r10Sleep(70);
+  assert.equal(calls.filter((c) => bodyOf(c).cmd === "md_subscribe").length, 1);
+  client.close();
+});
+
+test("R10 WS 1008 need_login：停自动重连，lastGateError 保留 reason", async () => {
+  const { client, wsList } = wsClient();
+  await client.connect(["order:*"]);
+  assert.equal(wsList.length, 1);
+  wsList[0].closeWith(1008, "need_login");
+  assert.equal(client.lastGateError?.code, "unauthorized");
+  assert.equal(client.lastGateError?.reason, "need_login");
+  assert.equal(client.lastGateError?.message, "[need_login] 请先登录 PowerQuant");
+  await r10Sleep(800);
+  assert.equal(wsList.length, 1);
+  client.close();
+});
+
+test("R10 hello 阶段 1008 need_login：GateDeniedError 且不重连", async () => {
+  const sockets: FakeWS[] = [];
+  const { client } = makeClient(snapshotRsp, {
+    webSocketFactory(url, protocols) {
+      const ws = new FakeWS(url, protocols);
+      ws.autoReply = null;
+      ws.send = (data: string) => {
+        ws.sent.push(data);
+        const req = JSON.parse(data) as Json;
+        if (req.cmd === "hello") setTimeout(() => ws.closeWith(1008, "need_login"), 0);
+      };
+      sockets.push(ws);
+      return ws as unknown as WebSocket;
+    },
+    pingTimeoutMs: 0,
+  });
+  await assert.rejects(
+    () => client.connect([], undefined),
+    (e: unknown) => e instanceof GateDeniedError && e.code === "unauthorized" &&
+      e.reason === "need_login",
+  );
+  assert.equal(client.lastGateError?.reason, "need_login");
+  await r10Sleep(800);
+  assert.equal(sockets.length, 1);
+  client.close();
+});
+
+test("R10 WS 握手不可读 → REST /api/v1/status 探活：401/403 归类且不循环重连", async () => {
+  // 401 need_login
+  {
+    const sockets: FakeWS[] = [];
+    const { client, calls } = makeClient(
+      (c: FetchCall): Response => {
+        if (c.url.includes("/api/v1/status")) {
+          return jsonRsp({
+            v: 1, type: "rsp", req_id: "-", cmd: "auth", ok: false,
+            error: {
+              code: "unauthorized", message: "[need_login] 请先登录 PowerQuant",
+              details: { reason: "need_login" }, suggestion: "请先扫码登录 PowerQuant 账号",
+            },
+          }, 401);
+        }
+        return snapshotRsp(c);
+      },
+      {
+        token: "t1",
+        pingTimeoutMs: 0,
+        webSocketFactory(url, protocols) {
+          const ws = new FakeWS(url, protocols, "reject");
+          sockets.push(ws);
+          return ws as unknown as WebSocket;
+        },
+      },
+    );
+    await assert.rejects(
+      () => client.connect(["order:*"]),
+      (e: unknown) => e instanceof GateDeniedError && e.code === "unauthorized" &&
+        e.reason === "need_login" && e.suggestion === "请先扫码登录 PowerQuant 账号",
+    );
+    assert.equal(client.lastGateError?.reason, "need_login");
+    const probe = calls.filter((c) => c.url.includes("/api/v1/status"));
+    assert.equal(probe.length, 1);
+    assert.equal((probe[0].init.headers as Headers).get("authorization"), "Bearer t1");
+    await r10Sleep(800);
+    assert.equal(sockets.length, 1);
+    client.close();
+  }
+  // 403 scope_denied
+  {
+    const sockets: FakeWS[] = [];
+    const { client } = makeClient(
+      (c: FetchCall): Response => {
+        if (c.url.includes("/api/v1/status")) {
+          return jsonRsp({
+            v: 1, type: "rsp", req_id: "-", cmd: "auth", ok: false,
+            error: {
+              code: "forbidden", message: "[scope_denied] 无行情数据授权",
+              details: { reason: "scope_denied", scope: "market_data" },
+            },
+          }, 403);
+        }
+        return snapshotRsp(c);
+      },
+      {
+        pingTimeoutMs: 0,
+        webSocketFactory(url, protocols) {
+          const ws = new FakeWS(url, protocols, "reject");
+          sockets.push(ws);
+          return ws as unknown as WebSocket;
+        },
+      },
+    );
+    await assert.rejects(
+      () => client.connect(["order:*"]),
+      (e: unknown) => e instanceof GateDeniedError && e.code === "forbidden" &&
+        e.reason === "scope_denied" &&
+        (e.details as Json).scope === "market_data",
+    );
+    await r10Sleep(800);
+    assert.equal(sockets.length, 1);
+    client.close();
+  }
+});
+
+test("R10 重连时订阅被拒（subscription_limit）不自动重放：一次即止", async () => {
+  const sockets: FakeWS[] = [];
+  let rejectSubscribe = false;
+  const factory = (url: string, protocols?: string | string[]): WebSocket => {
+    const ws = new FakeWS(url, protocols);
+    ws.autoReply = null;
+    ws.send = (data: string) => {
+      ws.sent.push(data);
+      const req = JSON.parse(data) as Json;
+      const cmd = String(req.cmd);
+      setTimeout(() => {
+        if (cmd === "hello") ws.reply({ connected_ms: 1 }, true, "hello");
+        else if (cmd === "subscribe" && rejectSubscribe) {
+          ws.replyError("subscription_limit", "[subscription_limit] 订阅超限", "subscribe");
+        } else ws.reply({}, true, cmd);
+      }, 0);
+    };
+    sockets.push(ws);
+    return ws as unknown as WebSocket;
+  };
+  const { client } = makeClient(snapshotRsp, {
+    webSocketFactory: factory,
+    pingTimeoutMs: 0,
+  });
+  await client.connect(["order:*"]);
+  rejectSubscribe = true;
+  sockets[0].close();
+  for (let i = 0; sockets.length < 2 && i < 100; i++) await r10Sleep(20);
+  assert.equal(sockets.length, 2);
+  await r10Sleep(800);
+  assert.equal(sockets.length, 2);
+  assert.equal(client.consistent, false);
+  client.close();
+});
+
+test("R10 getBars 只取 final（不发 include_forming）、旧长 channel 与旧字符串 remote_error 兼容组", async () => {
+  const { client, calls } = makeClient(handler({
+    get_bars: okRsp({
+      symbol: "600519.SH", period: "D1",
+      actual_begin_ts: 1, actual_end_ts: 1, ts_convention: "end",
+      bars: [{ ts: 1, close: 1500 }],
+      meta: {
+        source: "server", actual_begin_ts: 1, actual_end_ts: 1,
+        gaps: [], remote: null, loading: false, partial: true,
+        remote_error: "upstream timeout", note: "部分回源",
+      },
+    }, "get_bars"),
+  }));
+  const data = await client.getBars("600519.SH", "D1", { channel: "md:stock1:default" });
+  const call = calls.find((c) => bodyOf(c).cmd === "get_bars")!;
+  assert.deepEqual(paramsOf(call), {
+    symbol: "600519.SH", period: "D1", channel: "md:stock1:default",
+  });
+  assert.equal("include_forming" in paramsOf(call), false);
+  const meta = data.meta as Json;
+  assert.equal(meta.loading, false);
+  assert.equal(meta.partial, true);
+  assert.equal(meta.remote_error, "upstream timeout");
+  assert.equal(meta.note, "部分回源");
+  assert.equal("forming" in meta, false);
+  client.close();
+});
+

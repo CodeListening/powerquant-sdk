@@ -7,8 +7,12 @@
 
 | 症状（SDK 异常 / 应答） | 直接原因 | 去哪节 |
 |---|---|---|
-| `GateDenied(code="unauthorized")`（REST 401） | token 缺失/无效/已撤销 | [401](#401-unauthorized凭证无效) |
-| `GateDenied(code="forbidden")`（REST 403） | 已认证但权限不足（如 readonly 触写） | [403](#403-forbidden权限不足) |
+| `GateDenied(code="unauthorized")`（REST 401） | token 缺失/无效/已撤销，或平台未登录（`reason="need_login"`） | [401](#401-unauthorized凭证无效) / [登录门](#登录门need_login平台默认锁) |
+| `GateDenied(code="forbidden")`（REST 403） | 已认证但权限不足（如 readonly 触写）或行情权限域受限（`reason="scope_denied"`） | [403](#403-forbidden权限不足) / [scope_denied](#scope_denied403-行情权限域受限) |
+| WS 关闭码 `1008`（reason `need_login`） | 平台登录失效/权限撤销（桌面端单次关闭） | [登录门](#登录门need_login平台默认锁) |
+| `GateDenied(reason="scope_denied")`（403） | 行情数据授权域被拒（权限/权益） | [scope_denied](#scope_denied403-行情权限域受限) |
+| `SubscriptionLimitError(code="subscription_limit")` | 订阅符号容量上限（非时间限流） | [subscription_limit](#subscription_limit订阅符号容量上限) |
+| `CommandError(code="unreachable", details.reason="policy_unavailable")` | 无可用行情权限策略 | [policy_unavailable](#policy_unavailable无可用行情权限策略) |
 | `PlaceOrderError(code="risk_rejected")`，message `[gate] 原因` | 服务端风控拒单 | [风控拒单](#risk_rejected风控拒单) |
 | `InconsistentStateError` | 一致态未恢复时下了单 | [不一致态](#inconsistentstateerror不一致态拒单) |
 | `UnknownOutcome(cid, detail)` | 分歧窗口且对账仍未知 | [分歧窗口](#unknownoutcome分歧窗口未知结局) |
@@ -39,6 +43,32 @@
 **处置**：在 API 服务页把该 token 权限升到 `trade`（或另建一张 trade token）。注意 403 是**配置问题不是重试问题**——不要循环重试。可运行 `python/examples/readonly_gate.py` 观察这一行为。
 
 **审计**：拒单（含 readonly 触写）落审计，可在桌面端日志页（审计尾部）查看（`get_audit_tail` 只读面，admin 级；条目带 `token_id` / `permission` / `transport` / `code`，不含 Token 明文）。
+
+## 登录门 `need_login`（平台默认锁）
+
+**含义**：桌面端默认要求平台登录。未登录时仅七项白名单（登录/登出/状态等，以桌面 `LOGIN_WHITELIST` 为准）可达，其余命令返回 `unauthorized`（message `[need_login] 请先登录 PowerQuant`，行情读面 details 另带 `scope:"market_data"`）；WS 握手在锁定态直接 401 JSON 信封拒绝（details `reason:"need_login"`），已建连接在登录失效/权限撤销时由服务端以关闭码 `1008`（reason `need_login`）单次断开。
+
+**SDK 行为**：401/403 与 WS `1008` 均抛 `GateDenied` / `GateDeniedError`（`reason` 取 `details.reason`，`details`/`suggestion` 原样保留），并停止自动重连；WS 握手 401/403 已知拒绝优先（REST `GET /api/v1/status` 探活只补信息，探活失败/超时不遮蔽，仍归闸不重连）；握手状态不可读时探活 401/403 才归闸（TS 浏览器拿不到握手状态，不宣称识别所有握手失败），两者都非闸门才按断线退避；不自动重放被拒命令，也不循环重扫登录二维码。手动 `subscribe()` 被拒时保留原已确认订阅集合，重连只重发已确认集合。
+
+**处置**：在桌面端完成平台登录（扫码/授权）后重试或新建客户端；重启桌面端不会恢复登录，须重新授权。403 `scope_denied` 属权限/权益问题，检查 token 授权域/权益，不要循环扫码或重试。
+
+## `scope_denied`（403 行情权限域受限）
+
+**含义**：已登录但当前 token 缺少行情数据域授权（`forbidden`，`details.reason="scope_denied"`）。由真实行情命令（`md_subscribe`/`get_bars` 等 `md:api` 权限闸）触发，`details` 为 `{reason:"scope_denied",scope:"md:api",channel,op}`；`get_md_permission_policy` 查询本身不设 `md:api` 门，不会因此拒查。
+
+**处置**：在桌面端检查 token 授权域/平台权益；属配置/权限问题，SDK 已停止自动重连与自动重放，不要循环扫码或重试。
+
+## `subscription_limit`（订阅符号容量上限）
+
+**含义**：订阅的行情符号数超过当前策略上限（容量上限，**不是**时间限流，无 `retry_after*`/`kind`）。`details` 精确键：`scope`、`policy_version`、`limit_type:"subscription"`、`limit`、`used_symbols`、`requested_new_symbols`、`channel?`、`op?`。SDK 抛 `SubscriptionLimitError`（带 `limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version` 属性），不自动重放。
+
+**处置**：先退订不再需要的合约（`unsubscribe` / `md_unsubscribe`）释放名额，或缩小标的集合，或请操作员调整上限后显式重试；不要把本错误当时间限流做循环重试。
+
+## `policy_unavailable`（无可用行情权限策略）
+
+**含义**：`get_md_permission_policy()` 返回 `CommandError(code="unreachable")`，`details` 固定 `{scope:"market_data", reason:"policy_unavailable", op:"get_md_permission_policy"}`——桌面端当前无可用策略（未登录/未下发/本地无策略文件）。该查询本身不设 `md:api` 门；旧桌面端可能回 `malformed`「未知命令」，SDK 原样透传（不冒充 `UnsupportedFeature`），需升级桌面端。
+
+**处置**：先确认桌面端已登录且策略已下发；重试仍失败则检查桌面端设置与日志。不要用零值/猜测值替代策略（SDK 校验严格 DTO：`policy` 不得为 `null`、`pending` 可空或同形、`source` 仅 `server`/`cache`/`default`、容忍 `qps_burst` 与未知扩展；缺键/错型抛 `ProtocolError`，不静默补 0）。
 
 ## `risk_rejected`（风控拒单）
 
@@ -118,7 +148,7 @@
 3. 检查订阅参数 `channel` 是否为本机已连接通道的三段 gateway id（如 `md:ctp:default`，从 `discover()` 的 `channels[].id` 取）；裸 label / 两段 / 旧别名（`official`、`ctp-default`）会被服务端拒为 `malformed`「通道不存在」；`md_source` 已退役，不要再在 `hello` 里声明；
 4. 桌面端行情连接状态在桌面端界面确认（SDK 侧不管理行情通道连接）。
 
-K 线：订阅 `fut.bar:<合约>:<周期>` + `on_bar`，或 `client.get_bars(..., channel="md:...")` 拉历史（显式三段实例；零历史行回 `empty`，见 [`topics.md`](topics.md#5-bar-与周期词表14-档)）。
+K 线：订阅 `fut.bar:<合约>:<周期>` + `on_bar`，或 `client.get_bars(..., channel="md:...")` 拉历史（显式三段实例；只返回 final bar——桌面默认 `include_forming=false`，SDK 不暴露该参数；零根三态：`meta.loading=true` 回 `timeout`、无数据回 `empty`、上游故障回 `unreachable`（`details.reason="upstream_error"`），见 [`topics.md`](topics.md#5-bar-与周期词表14-档)）。
 
 ## `empty`（查询为空，非故障）
 

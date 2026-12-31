@@ -189,7 +189,12 @@ class InconsistentStateError(PQError):
 
 
 class GateDenied(CommandError):
-    """身份闸拒绝（401 unauthorized / 403 forbidden）；带 CommandError 统一 payload 字段。"""
+    """身份闸拒绝（401 unauthorized / 403 forbidden）；带 CommandError 统一 payload 字段。
+
+    ``details`` 原样保留（含 ``reason``：``need_login`` / ``scope_denied`` /
+    ``policy_unavailable`` 等），``reason`` 属性便捷取 ``details["reason"]``。
+    403 ``scope_denied`` 属权限/权益问题，调用方不应循环重扫登录二维码。
+    """
 
     def __init__(
         self,
@@ -200,6 +205,44 @@ class GateDenied(CommandError):
         suggestion: str | None = None,
     ) -> None:
         super().__init__(code, message, cmd=None, details=details, suggestion=suggestion)
+        self.reason: str | None = (
+            details.get("reason")
+            if isinstance(details, dict) and isinstance(details.get("reason"), str)
+            else None
+        )
+
+
+class SubscriptionLimitError(CommandError):
+    """订阅品种数超上限（信封 ``code == "subscription_limit"``）。
+
+    容量上限非时间限流：客户端须先退订释放名额后重试，**不可**按 ``retry_after``
+    自动重试。``details`` 精确键：``scope`` / ``policy_version`` /
+    ``limit_type:"subscription"`` / ``limit`` / ``used_symbols`` /
+    ``requested_new_symbols`` / ``channel?`` / ``op?``（无 ``kind`` 与 ``retry_after*``）。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        cmd: str | None = None,
+        *,
+        details: dict[str, Any] | None = None,
+        suggestion: str | None = None,
+    ) -> None:
+        super().__init__(code, message, cmd=cmd, details=details, suggestion=suggestion)
+        d = details if isinstance(details, dict) else {}
+        self.limit_type = d.get("limit_type") if isinstance(d.get("limit_type"), str) else None
+        self.limit = d.get("limit") if isinstance(d.get("limit"), int) else None
+        self.used_symbols = d.get("used_symbols") if isinstance(d.get("used_symbols"), int) else None
+        self.requested_new_symbols = (
+            d.get("requested_new_symbols")
+            if isinstance(d.get("requested_new_symbols"), int)
+            else None
+        )
+        self.policy_version = (
+            d.get("policy_version") if isinstance(d.get("policy_version"), int) else None
+        )
 
 
 def rsp_error_payload(rsp: dict[str, Any]) -> dict[str, Any]:

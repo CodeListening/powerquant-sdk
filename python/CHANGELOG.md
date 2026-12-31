@@ -2,6 +2,22 @@
 
 版本政策：SemVer；破坏性变更须升 major 或按契约 `v2` 同步，弃用别名至少保留 1 个 minor。
 
+### 契约测试与行为缺口修复（R13，0.5.0 开发段内，信封仍 v1）
+
+- **共享契约向量消费测试**：新增 `python/tests/test_fixture_contract.py` 消费 `fixtures/contract/strategy-api-cases.json` 101 例与 14 条错误 details 样本（`jsonschema` 校验入站帧 + 真实错误映射），含 4 个负断言红测。
+- **策略 DTO 收紧**：`validate_md_permission_policy` 要求 `policy` 非 `null`、`pending` 可空或同形 5 键、`source` 仅 `server`/`cache`/`default`；`policy` 容忍 `qps_burst` 与未知扩展；`MdPermissionSummary` 6 键摘要单独校验。
+- **手动订阅拒绝后不丢原集合**：`subscribe()` 先校验成功再写 `topics`/`filter`/`channel`；被拒保留原集合与一致态，重连只重发已确认集合（`test_r13_manual_subscribe_rejected_keeps_confirmed_set_and_replays_only_x`）。
+- **握手 401/403 优先**：`_rest_probe_gate` 探活失败/超时不再遮蔽已知握手 401/403（仍抛 `GateDenied` 不重连）；新增 `_ws_handshake_status` 兼容 websockets 13 `InvalidStatusCode.status_code` 与新版 `InvalidStatus`；`connect()` 空 `topics` 只建 WS 不发空 `subscribe`。
+- **旧桌面端兼容与文案**：新增 `python/tests/test_r13_gaps.py`（长通道 id + 嵌套 `remote_error` + 未知 `meta` 透传、三态分支、旧桌面端五格、继承链）；修正 `get_md_permission_policy` 文档/注释中「查询本身要求 `md:api`」误述；真实行情命令（`md_subscribe`/`ensure_md_subscribed`/`get_bars`）覆盖 `forbidden + scope_denied` 对象、`except` 顺序与请求不重发。**真实旧版本包未实跑，跨版本兼容标注「未确认」**。
+
+### 行情权限策略与登录门（R10，同步桌面端契约，additive）
+
+- **新增权限策略查询**：`get_md_permission_policy()`（严格空 `params`；成功应答 13 键，新增 DTO `MdPermissionPolicy`（5 键）/ `MdPermissionPolicyView`（13 键）/ `MdPermissionSummary`（6 键摘要）；缺键或错型抛 `ProtocolError` 不静默补 0；无可用策略回 `unreachable`，`details={scope:"market_data",reason:"policy_unavailable",op:"get_md_permission_policy"}` 经 `CommandError.details` 原样透传，不映射 `UnsupportedFeature`；旧桌面端回 `malformed`「未知命令」原样透传）。
+- **新增错误码 `subscription_limit`**：新增 `SubscriptionLimitError(CommandError)`（附 `limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version` 属性；容量上限非时间限流，无 `retry_after`/`kind`）；`ERROR_CODES` 词表追加（17 码）；被拒命令不自动重放。
+- **身份/权限闸与登录门**：`GateDenied` 新增 `reason`（取 `details.reason`，如 `need_login` / `scope_denied`），`details`/`suggestion` 原样保留；REST 401/403、WS 握手 401、WS 关闭码 `1008`（含 `need_login`）统一归类 `GateDenied` 并停止自动重连；握手不可读时先 `GET /api/v1/status` 探活（401/403 → `GateDenied`，不可达才退避重连）；订阅被拒（`malformed`/`subscription_limit`/`forbidden`/`unauthorized`）不自动重放；403 `scope_denied` 不循环扫码；收到 1008 时在途 `hello`/`subscribe` 立即以 `GateDenied` 失败。
+- **历史只取 final 与通道名兼容**：`get_bars` 不暴露 `include_forming`（桌面默认 `false`，只返回 final）；`meta` 的 `loading`/`partial`/`remote_error`/`note` 等 additive 键原样透传；旧长通道名输入兼容、输出规范短三段（客户端不做名称归一）。
+- **契约镜像与测试**：`docs/strategy-api/*` 与 `fixtures/contract/strategy-api-cases.json` 随桌面端同步；`python/docs/api.md`、README、mock（1008 / subscribe 拒 / 401/403 details）与测试同步。版本号仍为 `0.5.0`（标签不动）。
+
 ### 历史归属收敛（W-10，破坏性变更，服务端主导）
 
 - 服务端拒收旧形订单 `source`（`strategy:<id>@<hash8>`），存量历史须先离线迁移（`ops/w10_migrate.py`）；`tokens.json` 根级 `used_ids` 使已用于下单的 token id 撤销/删除后均不可复用（缺失/损坏 fail-closed）。SDK 不生成旧形 `source`、不调用 token 管理命令，调用代码无需改动。

@@ -436,7 +436,66 @@ class DiscoverChannel(TypedDict):
     last_data_ts: int | None
 
 
-class DiscoverAccount(TypedDict):
+class TradingRules(TypedDict):
+    order_types: list[str]
+    offset_required: bool
+    quantity_unit: str
+    simulation: bool
+
+
+class MdPermissionPolicy(TypedDict):
+    """行情权限策略现行版/待生效版（5 键）。"""
+
+    policy_version: int
+    qps_per_sec: int
+    daily_limit: int
+    subscription_symbol_limit: int
+    effective_at_ms: int
+
+
+MdPolicySource = Literal["server", "cache", "default"]
+
+
+class MdPermissionPolicyView(TypedDict):
+    """``get_md_permission_policy`` 成功应答（13 键；无可用策略时服务端回 unreachable）。
+
+    ``policy`` 必为 5 键策略对象（不得 null；容忍旧 ``qps_burst`` 等扩展键原样保留），
+    ``pending`` 为同形对象或 null，``source`` 仅 ``server``/``cache``/``default``。
+    """
+
+    policy: MdPermissionPolicy
+    pending: MdPermissionPolicy | None
+    source: MdPolicySource
+    policy_version: int
+    qps_per_sec: int
+    day: str
+    day_used: int
+    day_limit: int
+    subscription_symbol_limit: int
+    used_symbols: int
+    last_fetch_ms: int | None
+    last_fetch_ok: bool | None
+    last_reject_reason: str | None
+
+
+class MdPermissionSummary(TypedDict):
+    """``get_md_status`` / ``md_status`` 的 ``md_permission`` 6 键摘要（无策略时六键全 0）。"""
+
+    policy_version: int
+    qps_per_sec: int
+    day_limit: int
+    day_used: int
+    subscription_symbol_limit: int
+    used_symbols: int
+
+
+class _DiscoverAccountOptional(TypedDict, total=False):
+    account_id: str
+    status: str
+    trading_rules: TradingRules
+
+
+class DiscoverAccount(_DiscoverAccountOptional):
     id: str
     type: str
     label: str
@@ -511,6 +570,68 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _valid_policy(p: Any) -> bool:
+    return isinstance(p, dict) and all(
+        _is_int(p.get(k)) for k in (
+            "policy_version", "qps_per_sec", "daily_limit",
+            "subscription_symbol_limit", "effective_at_ms",
+        )
+    )
+
+
+_MD_POLICY_VIEW_INT_KEYS = (
+    "policy_version", "qps_per_sec", "day_used", "day_limit",
+    "subscription_symbol_limit", "used_symbols",
+)
+_MD_POLICY_SOURCES = ("server", "cache", "default")
+
+
+def validate_md_permission_policy(
+    data: Any, cmd: str = "get_md_permission_policy"
+) -> dict[str, Any]:
+    """严格校验 ``get_md_permission_policy`` 13 键应答（缺键/错型抛 ProtocolError）。
+
+    ``policy`` 不得为 null；``pending`` 可空或同形；``source`` 仅三值；策略对象只投影五键，
+    额外扩展键（旧 ``qps_burst`` 或未知新增键）容忍并原样保留。
+    """
+    def bad(why: str) -> ProtocolError:
+        return ProtocolError(f"{cmd} 响应协议形状非法: {why}", cmd, details={"reason": why})
+
+    if not isinstance(data, dict):
+        raise bad("data 非对象")
+    if "policy" not in data:
+        raise bad("缺 policy 键")
+    if not _valid_policy(data.get("policy")):
+        raise bad("policy 须为 5 键策略对象（不得为 null）")
+    if "pending" not in data:
+        raise bad("缺 pending 键")
+    if data.get("pending") is not None and not _valid_policy(data.get("pending")):
+        raise bad("pending 须为 5 键策略对象或 null")
+    for k in _MD_POLICY_VIEW_INT_KEYS:
+        if not _is_int(data.get(k)):
+            raise bad(f"{k} 缺失或非整数")
+    if data.get("source") not in _MD_POLICY_SOURCES:
+        raise bad("source 缺失或非 server/cache/default")
+    if not isinstance(data.get("day"), str):
+        raise bad("day 缺失或非字符串")
+    for k in ("last_fetch_ms",):
+        if k not in data:
+            raise bad(f"缺 {k} 键")
+        v = data.get(k)
+        if v is not None and not _is_int(v):
+            raise bad(f"{k} 须为整数或 null")
+    if "last_fetch_ok" not in data:
+        raise bad("缺 last_fetch_ok 键")
+    if data.get("last_fetch_ok") is not None and not isinstance(data.get("last_fetch_ok"), bool):
+        raise bad("last_fetch_ok 须为布尔或 null")
+    if "last_reject_reason" not in data:
+        raise bad("缺 last_reject_reason 键")
+    lrr = data.get("last_reject_reason")
+    if lrr is not None and not isinstance(lrr, str):
+        raise bad("last_reject_reason 须为字符串或 null")
+    return data
+
+
 def validate_discover(data: Any) -> dict[str, Any]:
     """严格校验 GET /api/v1/discover 的 data（三档裁剪后的空列表合法，缺键/错型非法）。"""
     def bad(why: str) -> ProtocolError:
@@ -555,6 +676,19 @@ def validate_discover(data: Any) -> dict[str, Any]:
             raise bad(f"accounts[{i}].ops 非字符串数组")
         if not _is_int(r.get("ops_count")):
             raise bad(f"accounts[{i}].ops_count 类型错")
+        if any(k in r and not isinstance(r[k], str) for k in ("account_id", "status")):
+            raise bad(f"accounts[{i}] 账户标识或状态类型错")
+        if "trading_rules" in r:
+            rules = r["trading_rules"]
+            if (
+                not isinstance(rules, dict)
+                or not isinstance(rules.get("order_types"), list)
+                or not all(isinstance(v, str) for v in rules["order_types"])
+                or not isinstance(rules.get("offset_required"), bool)
+                or not isinstance(rules.get("quantity_unit"), str)
+                or not isinstance(rules.get("simulation"), bool)
+            ):
+                raise bad(f"accounts[{i}].trading_rules 类型错")
     p = data["permissions"]
     vs = p.get("visible_scopes")
     if (

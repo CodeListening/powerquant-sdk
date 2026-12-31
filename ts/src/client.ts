@@ -7,20 +7,20 @@
 
 import {
   ChannelRequiredError, CommandError, GateDeniedError, InconsistentStateError,
-  PlaceOrderError, PlaceOrderInconsistentError, ProtocolError, PQError, SyncInconsistentError,
-  UnknownOutcomeError, UnsupportedFeatureError, rspErrorPayload, type Json,
+  PlaceOrderError, PlaceOrderInconsistentError, ProtocolError, PQError, SubscriptionLimitError,
+  SyncInconsistentError, UnknownOutcomeError, UnsupportedFeatureError, rspErrorPayload, type Json,
 } from "./errors.js";
 import {
   ACCOUNT_INSTRUMENT_REQUIRED_KEYS, ACCOUNT_VIEW_REQUIRED_KEYS, ORDER_REQUIRED_KEYS,
   POSITION_DETAIL_REQUIRED_KEYS, POSITION_ROW_REQUIRED_KEYS, SECURITY_ROW_REQUIRED_KEYS,
-  TRADE_REQUIRED_KEYS, parseDiscover, requireOneRow, rowsOf,
-  type AccountInstrument, type AccountView, type DiscoverResult, type Order,
-  type PositionDetail, type PositionRow, type ResyncResult, type SecurityListPage,
-  type Trade,
+  TRADE_REQUIRED_KEYS, parseDiscover, parseMdPermissionPolicyView, requireOneRow, rowsOf,
+  type AccountInstrument, type AccountView, type DiscoverResult, type MdPermissionPolicyView,
+  type Order, type PositionDetail, type PositionRow, type ResyncResult,
+  type SecurityListPage, type Trade,
 } from "./models.js";
 import {
-  ENVELOPE_VERSION, buildHelloParams, buildSubscribeParams, newReqId, parseFrame,
-  validateFilter, validatePattern, wsSubprotocols,
+  ENVELOPE_VERSION, buildHelloParams, buildSubscribeParams, channelSourceKey, newReqId,
+  parseChannelControl, parseFrame, validateFilter, validatePattern, wsSubprotocols,
   type Event, type Rsp, type SubscribeFilter,
 } from "./protocol.js";
 import { createClientOrderIdGenerator } from "./idempotency.js";
@@ -32,6 +32,13 @@ const REJECTED_STATES = new Set(["rejected", "risk_rejected"]);
 const KNOWN_ORDER_STATES = new Set([...ACCEPTED_STATES, "cancelled"]);
 const CHANNEL_REQUIRED_MSG = '未指定 channel：行情调用须显式传入 channel（三段 gateway id，如 "md:stock-local1:default" / "md:stock-local2:default"）';
 
+/** 订阅命令被永久拒绝（配置非法 / 订阅容量上限 / 权限闸）→ 不自动重放。 */
+function isPermanentSubscribeError(e: unknown): boolean {
+  if (e instanceof SubscriptionLimitError) return true;
+  return e instanceof CommandError && e.cmd === "subscribe" &&
+    (e.code === "malformed" || e.code === "forbidden" || e.code === "unauthorized");
+}
+
 export interface PQClientOptions {
   baseUrl: string;
   wsUrl?: string;
@@ -42,6 +49,16 @@ export interface PQClientOptions {
   pingTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string, protocols?: string | string[]) => WebSocket;
+}
+
+/** 单一行情来源的独立订阅，序号与缺口计数仅在本路有意义。 */
+export interface MarketWatch {
+  readonly channel: string;
+  readonly lastSeq: number;
+  readonly gapCount: number;
+  readonly connected: boolean;
+  readonly closed: boolean;
+  close(): Promise<void>;
 }
 
 export interface PlaceOrderParams {
@@ -104,6 +121,12 @@ interface Pending {
   resolve: (data: Json) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** ack 已消费（拒重复应答）；pending 项保留至完成/超时/关闭唯一赢家才清除。 */
+  ackConsumed?: boolean;
+  /** ok 应答到达时同步先跑前缀（建补发状态/提交已确认意图），再 resolve；isCurrent 复核 pending 所有权。 */
+  onAck?: (data: Json, isCurrent?: () => boolean, signal?: AbortSignal) => Promise<Json>;
+  /** 本次请求的 ack 校准控制器：timeout/close/断连只 abort 本次校准的三路 REST 信号。 */
+  ackCtl: AbortController;
 }
 
 function safeCall<T>(fn: (arg: T) => void | Promise<void>, arg: T): void {
@@ -279,6 +302,7 @@ function cmdError(
 ): CommandError {
   if (code === "unsupported") return new UnsupportedFeatureError(code, message, cmd, details, suggestion);
   if (code === "inconsistent") return new SyncInconsistentError(code, message, cmd, details, suggestion);
+  if (code === "subscription_limit") return new SubscriptionLimitError(code, message, cmd, details, suggestion);
   return new CommandError(code, message, cmd, details, suggestion);
 }
 
@@ -303,6 +327,8 @@ export class PQClient {
   private _ws: WebSocket | null = null;
   private _topics: string[] = [];
   private _subscriptionChannel?: string;
+  /** 当前 socket 已确认的有效行情源（桌面 source_key 口径；null = 无确认源）。 */
+  private _confirmedChannelKey: string | null = null;
   private _filter: SubscribeFilter | null = null;
   private _lastSeq = 0;
   private _replayRemaining = 0;
@@ -314,8 +340,12 @@ export class PQClient {
   private _orderSnapshot: Json | null = null;
   private _silent = false;
   private _closed = false;
+  private readonly _watches = new Set<MarketWatch>();
+  private _marketOnly = false;
+  private _marketGapCount = 0;
   private _pingTimer: ReturnType<typeof setTimeout> | null = null;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lastGateError: GateDeniedError | null = null;
 
   constructor(opts: PQClientOptions) {
     this._opts = opts;
@@ -338,12 +368,55 @@ export class PQClient {
   get identity(): Json | null { return this._identity; }
   get session(): string { return this._session; }
   get filter(): SubscribeFilter | null { return this._filter; }
+  /** 最近一次身份/权限闸（401/403/WS 1008）错误；`reason` 取 `details.reason`。 */
+  get lastGateError(): GateDeniedError | null { return this._lastGateError; }
 
   addEventHandler(fn: EventHandler): void { this._eventHandlers.push(fn); }
   addResyncHandler(fn: ResyncHandler): void { this._resyncHandlers.push(fn); }
   addStateHandler(fn: StateHandler): void { this._stateHandlers.push(fn); }
 
   // ------------------------------------------------------------ 生命周期
+
+  /**
+   * 已知握手 401/403 直接按握手归类（不先取探活，相反探活/超时不会覆盖原分类）；
+   * 仅握手状态不可读（浏览器默认面）才靠 REST `/api/v1/status` 补测 401/403；
+   * 探活失败/非 401/403 时无法识别握手失败，按普通失败交调用方/退避重连（不宣称识别所有握手失败）。
+   */
+  private async _probeGate(wsStatus: number | null = null): Promise<GateDeniedError | null> {
+    if (wsStatus === 401 || wsStatus === 403) {
+      const code = wsStatus === 401 ? "unauthorized" : "forbidden";
+      return new GateDeniedError(code, `WS 握手被拒（HTTP ${wsStatus}）`);
+    }
+    const url = new URL("/api/v1/status", `${this.baseUrl}/`).toString();
+    const headers = new Headers();
+    if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => { try { ctl.abort(); } catch { /* ignore */ } }, this.requestTimeoutMs);
+    try {
+      const rsp = await this._fetchImpl(url, { method: "GET", headers, signal: ctl.signal });
+      let parsed: { code: string; message: string; details: Json | null; suggestion: string | null } | null = null;
+      try {
+        const body = (await rsp.json()) as Json;
+        parsed = rspErrorPayload(body);
+      } catch {
+        parsed = null;
+      }
+      if (rsp.status === 401 || rsp.status === 403) {
+        const code = rsp.status === 401 ? "unauthorized" : "forbidden";
+        return new GateDeniedError(
+          parsed && parsed.code !== "unknown" ? parsed.code : code,
+          parsed?.message || `HTTP ${rsp.status}`,
+          parsed?.details ?? null,
+          parsed?.suggestion ?? null,
+        );
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   private _marketChannel(topics: string[], channel?: string): string | undefined {
     for (const t of topics) validatePattern(t);
@@ -359,37 +432,139 @@ export class PQClient {
       this._filter = filter === null ? null : validateFilter(filter);
     }
     this._closed = false;
+    this._lastGateError = null;
     this._setConsistent(false);
     const protocols = wsSubprotocols(this.token);
     const factory = this._opts.webSocketFactory ?? ((u: string, p?: string | string[]) => new WebSocket(u, p));
     const ws = factory(this.wsUrl, protocols);
     this._ws = ws;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new CommandError("timeout", "WS 连接超时", "connect"));
-      }, this.requestTimeoutMs);
-      ws.onopen = () => { clearTimeout(timer); resolve(); };
-      ws.onerror = () => { clearTimeout(timer); reject(new CommandError("unreachable", "WS 连接失败", "connect")); };
-      ws.onmessage = (ev) => { if (this._ws === ws) this._onFrame(String(ev.data)); };
-      ws.onclose = () => { if (this._ws === ws) this._onClose(); };
-      if (ws.readyState === ws.OPEN) { clearTimeout(timer); resolve(); }
-    });
+    this._confirmedChannelKey = null;
+    let wsStatus: number | null = null;
+    const statusFrom = (ev: unknown): number | null => {
+      if (!ev || typeof ev !== "object") return null;
+      const o = ev as Record<string, unknown>;
+      // 标准浏览器 CloseEvent 不暴露 HTTP 状态；自定义 webSocketFactory 可附 status/statusCode
+      for (const k of ["status", "statusCode", "httpStatus"]) {
+        const v = o[k];
+        if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
+      }
+      return null;
+    };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let opened = false;
+        const timer = setTimeout(() => {
+          reject(new CommandError("timeout", "WS 连接超时", "connect"));
+        }, this.requestTimeoutMs);
+        ws.onopen = () => { opened = true; clearTimeout(timer); resolve(); };
+        ws.onerror = (ev) => {
+          if (!opened) {
+            wsStatus = statusFrom(ev) ?? wsStatus;
+            clearTimeout(timer);
+            reject(new CommandError("unreachable", "WS 连接失败", "connect"));
+          }
+        };
+        ws.onmessage = (ev) => { if (this._ws === ws) this._onFrame(String(ev.data)); };
+        ws.onclose = (ev) => {
+          if (!opened) {
+            wsStatus = statusFrom(ev) ?? wsStatus;
+            clearTimeout(timer);
+            reject(new CommandError("unreachable", "WS 握手被拒（不可读）", "connect"));
+            return;
+          }
+          if (this._ws === ws) this._onClose(ev);
+        };
+        if (ws.readyState === ws.OPEN) { opened = true; clearTimeout(timer); resolve(); }
+      });
+    } catch (e) {
+      // 已知握手 401/403 直接归类；不可读握手才 REST 探活（401/403 → GateDenied，不无限重连）
+      await Promise.resolve();
+      const gate = await this._probeGate(wsStatus);
+      if (this._ws === ws) this._ws = null;
+      if (gate) { this._lastGateError = gate; throw gate; }
+      throw e;
+    }
     const hello = buildHelloParams();
     this._identity = await this.wsRequest("hello", hello);
-    try {
-      await this._subscribe();
-    } catch (e) {
-      if (e instanceof CommandError && e.code === "malformed") await this.close();
-      throw e;
+    if (this._topics.length) {
+      try {
+        await this._subscribe();
+      } catch (e) {
+        // 订阅被拒（配置非法/订阅上限/权限闸）不自动重放：关客户端，交调用方处置。
+        if (isPermanentSubscribeError(e)) await this.close();
+        throw e;
+      }
+    } else {
+      // 空 topics：对齐 Python 空集跳过建流（hello-only；服务端拒空 subscribe），会话可用。
+      this._setConsistent(true);
     }
     this._armPing();
   }
 
+  /** 每次创建独立的行情会话，重连时沿用该路的 session 与 lastSeq。 */
+  async watchMarket(topics: string[], onEvent: EventHandler, channel: string): Promise<MarketWatch> {
+    if (this._closed) throw new PQError("客户端已关闭");
+    const selected = this._requireChannel(channel);
+    if (!/^md:[^:\s]+:[^:\s]+$/.test(selected)) throw new PQError("channel 须为 md:type:label");
+    if (!topics.length || typeof onEvent !== "function") throw new PQError("须提供行情主题与事件回调");
+    for (const topic of topics) {
+      validatePattern(topic);
+      if (!topic.split(":", 1)[0].includes(".")) throw new PQError("watchMarket 只支持行情主题");
+    }
+    const child = new PQClient({ ...this._opts, session: "md-" + crypto.randomUUID().replace(/-/g, "") });
+    child._marketOnly = true;
+    child.addEventHandler(onEvent);
+    const watch: MarketWatch = {
+      channel: selected,
+      get lastSeq() { return child.lastSeq; },
+      get gapCount() { return child._marketGapCount; },
+      get connected() { return !child._closed && child._ws?.readyState === 1 && !!child.identity; },
+      get closed() { return child._closed; },
+      close: async () => {
+        this._watches.delete(watch);
+        await child.close();
+      },
+    };
+    this._watches.add(watch);
+    try {
+      await child.connect(topics, null, selected);
+      if (watch.closed) throw new PQError("行情会话已关闭");
+      return watch;
+    } catch (e) {
+      await watch.close();
+      throw e;
+    }
+  }
+
+  async getTraderStatus(): Promise<Json> {
+    const status = await this._restCmd("get_trader_status", {});
+    if (!Array.isArray(status.gateways)) throw new ProtocolError("交易状态缺少 gateways 数组", "get_trader_status");
+    return status;
+  }
+
+  async getRiskStatus(): Promise<Json> {
+    const status = await this._restCmd("get_risk_status", {});
+    if (typeof status.kill_latched !== "boolean") throw new ProtocolError("风控状态缺少 kill_latched 布尔值", "get_risk_status");
+    return status;
+  }
+
   async subscribe(topics: string[], filter?: SubscribeFilter | null, channel?: string): Promise<void> {
-    this._subscriptionChannel = this._marketChannel(topics, channel);
-    this._topics = [...topics];
-    this._filter = filter === undefined || filter === null ? null : validateFilter(filter);
-    await this._subscribe();
+    const selected = this._marketChannel(topics, channel);
+    const nextFilter = filter === undefined || filter === null ? null : validateFilter(filter);
+    await this.wsRequest(
+      "subscribe", this._subscribeParams([...topics], nextFilter, selected),
+      (data, isCurrent, signal) => {
+        const rsp = this._checkSubscribeRsp(data);
+        // 仅 ok 应答进 hook：提交服务端已确认的意图；被拒保留原意图与一致态（重连只发原集合）。
+        this._topics = [...topics];
+        this._filter = nextFilter;
+        this._subscriptionChannel = selected;
+        this._confirmSource(rsp, selected);
+        this._setConsistent(false);
+        return this._handleGap((rsp.gap && typeof rsp.gap === "object" ? rsp.gap : {}) as Json, isCurrent, signal)
+          .then(() => data);
+      },
+    );
   }
 
   async unsubscribe(topics?: string[]): Promise<void> {
@@ -404,6 +579,7 @@ export class PQClient {
       this._topics = this._topics.filter((t) => !drop.has(t));
     }
     this._subscriptionChannel = this._marketChannel(this._topics, this._subscriptionChannel);
+    if (!this._subscriptionChannel) this._confirmedChannelKey = null;
     this._invalidateTicket();
   }
 
@@ -435,7 +611,9 @@ export class PQClient {
     });
   }
 
-  /** 历史 K 线（显式实例 channel 恒必填三段 gateway id，忠实直发不选源不回退；零历史行服务端回 empty）。 */
+  /** 历史 K 线（显式实例 channel 恒必填三段 gateway id，忠实直发不选源不回退；零历史行服务端回 empty）。
+   * 历史口只取 final（桌面默认 `include_forming=false`，不附 forming）；forming 由订阅事件或策略端自行聚合。
+   */
   async getBars(
     symbol: string,
     period = "D1",
@@ -533,6 +711,21 @@ export class PQClient {
     return this._restCmd("get_channel_caps", params);
   }
 
+  /** 行情权限策略与当日用量（严格空 params；成功应答 13 键）。
+   *
+   * `policy` 为 5 键策略对象且不得为 null（容忍旧 `qps_burst` 等扩展键原样保留），`pending`
+   * 同形或 null，`source` 仅 `server`/`cache`/`default`。该查询本身不设 `md:api` 门（只读）；
+   * 行情命令（如 `getBars` / `ensureMdSubscribed`）在 `md:api` 未授权/撤销时回 forbidden
+   * → GateDeniedError(reason="scope_denied")，details `{reason, scope:"md:api", channel, op}`。
+   * 无可用策略服务端回 unreachable（details `{scope:"market_data",reason:"policy_unavailable",op}`，
+   * 经 CommandError 保留 details 透传）；缺/坏凭证 GateDeniedError(unauthorized)；
+   * 响应缺键/错型抛 ProtocolError。
+   */
+  async getMdPermissionPolicy(): Promise<MdPermissionPolicyView> {
+    const data = await this._restCmd("get_md_permission_policy", {});
+    return parseMdPermissionPolicyView(data, "get_md_permission_policy");
+  }
+
   /** 唯一公开发现入口：GET /api/v1/discover；三档裁剪由服务端按 token 决定，合法空表原样保留，缺必填/错型抛 ProtocolError。 */
   async discover(): Promise<DiscoverResult> {
     return parseDiscover(await this._restGet("/api/v1/discover"));
@@ -540,6 +733,7 @@ export class PQClient {
 
   async close(): Promise<void> {
     this._closed = true;
+    const closing = [...this._watches].map(watch => watch.close());
     this._setConsistent(false);
     this._clearTimers();
     const ws = this._ws;
@@ -547,9 +741,11 @@ export class PQClient {
     if (ws) { try { ws.close(); } catch { /* 关闭失败不影响收尾 */ } }
     for (const p of this._pending.values()) {
       clearTimeout(p.timer);
+      p.ackCtl.abort();
       p.reject(new CommandError("unreachable", "客户端已关闭", "close"));
     }
     this._pending.clear();
+    await Promise.all(closing);
     const inflight = [...this._inflight.entries()];
     for (const [ctl] of inflight) {
       try { ctl.abort(new DOMException("客户端已关闭", "AbortError")); } catch { ctl.abort(); }
@@ -559,26 +755,54 @@ export class PQClient {
 
   // ------------------------------------------------------------ WS 帧泵
 
-  private _subscribe(): Promise<Json> {
-    this._setConsistent(false);
-    const params = buildSubscribeParams(this._topics, this._session, {
-      filter: this._filter,
+  private _subscribeParams(topics: string[], filter: SubscribeFilter | null, channel?: string): Json {
+    return buildSubscribeParams(topics, this._session, {
+      filter,
       lastSeq: this._lastSeq,
-      channel: this._subscriptionChannel,
-    });
-    return this.wsRequest("subscribe", params).then(async (rsp) => {
-      const expansion = rsp.md_expansion as Json | undefined;
-      if (expansion?.reason === "error") {
-        throw new CommandError("malformed",
-          "行情订阅失败，请核对完整 channel（md:type:label）：" + str(expansion.note), "subscribe");
-      }
-      await this._handleGap((rsp.gap && typeof rsp.gap === "object" ? rsp.gap : {}) as Json);
-      return rsp;
+      channel,
     });
   }
 
-  private async _handleGap(gap: Json): Promise<void> {
+  private _checkSubscribeRsp(rsp: Json): Json {
+    const expansion = rsp.md_expansion as Json | undefined;
+    if (expansion?.reason === "error") {
+      throw new CommandError("malformed",
+        "行情订阅失败，请核对完整 channel（md:type:label）：" + str(expansion.note), "subscribe");
+    }
+    return rsp;
+  }
+
+  private _confirmSource(data: Json, requested?: string): void {
+    // 仅限有行情意图的订阅生成确认源；无源 ack 不得为订单订阅造源。
+    if (!this._topics.some((t) => t === "*" || t.split(":", 1)[0].includes("."))) {
+      this._confirmedChannelKey = null;
+      return;
+    }
+    const actual = data.channel;
+    const src = typeof actual === "string" && actual.trim() ? actual : requested;
+    this._confirmedChannelKey = src ? channelSourceKey(src) : null;
+  }
+
+  private _subscribe(): Promise<Json> {
+    this._setConsistent(false);
+    const params = this._subscribeParams(this._topics, this._filter, this._subscriptionChannel);
+    return this.wsRequest("subscribe", params, (data, isCurrent, signal) => {
+      const rsp = this._checkSubscribeRsp(data);
+      this._confirmSource(rsp, this._subscriptionChannel);
+      return this._handleGap((rsp.gap && typeof rsp.gap === "object" ? rsp.gap : {}) as Json, isCurrent, signal)
+        .then(() => data);
+    });
+  }
+
+  private async _handleGap(gap: Json, isCurrent?: () => boolean, signal?: AbortSignal): Promise<void> {
     const advice = gap.advice;
+    if (this._marketOnly) {
+      this._replayRemaining = 0;
+      if (advice && advice !== "none" && advice !== "replay") {
+        const baseline = gap.server_final_seq;
+        this._lastSeq = typeof baseline === "number" && Number.isSafeInteger(baseline) && baseline >= 0 ? baseline : 0;
+      }
+    }
     if (!advice || advice === "none") { this._setConsistent(true); return; }
     if (advice === "replay") {
       const n = Number(gap.replayed ?? 0);
@@ -587,11 +811,11 @@ export class PQClient {
       // shortcut: replay 帧数由服务端给出，不自行审计内容；计数耗尽即恢复一致。
     } else if (advice === "full_resync") {
       this._setConsistent(false);
-      await this._resyncInternal("full_resync");
+      await this._resyncInternal("full_resync", isCurrent, signal);
     } else {
       console.warn("[powerquant] 未知 gap.advice，按 full_resync 保守校准:", advice);
       this._setConsistent(false);
-      await this._resyncInternal("unknown-advice");
+      await this._resyncInternal("unknown-advice", isCurrent, signal);
     }
   }
 
@@ -603,32 +827,63 @@ export class PQClient {
       const rsp = frame as Rsp;
       if (rsp.req_id === "-" && rsp.cmd === "ping") return;
       const p = this._pending.get(rsp.req_id);
-      if (!p) return;
-      this._pending.delete(rsp.req_id);
-      clearTimeout(p.timer);
-      if (rsp.ok) p.resolve(rsp.data ?? {});
-      else {
+      if (!p || p.ackConsumed) return;
+      p.ackConsumed = true;
+      if (rsp.ok) {
+        if (p.onAck) {
+          // 保留 pending 与 timer 到唯一赢家；同步跑 onAck 前缀，慢校准完成后核所有权再结清。
+          const ws = this._ws;
+          const isCurrent = (): boolean =>
+            this._pending.get(rsp.req_id) === p && this._ws === ws && !this._closed && !p.ackCtl.signal.aborted;
+          const finish = (fn: () => void): void => {
+            if (!isCurrent()) return;
+            this._pending.delete(rsp.req_id);
+            clearTimeout(p.timer);
+            fn();
+          };
+          try {
+            Promise.resolve(p.onAck(rsp.data ?? {}, isCurrent, p.ackCtl.signal)).then(
+              (data) => finish(() => p.resolve(data)),
+              (err: unknown) => finish(() => p.reject(err instanceof Error ? err : new CommandError("malformed", str(err), rsp.cmd))),
+            );
+          } catch (e) {
+            finish(() => p.reject(e instanceof Error ? e : new CommandError("malformed", str(e), rsp.cmd)));
+          }
+          return;
+        }
+        this._pending.delete(rsp.req_id);
+        clearTimeout(p.timer);
+        p.resolve(rsp.data ?? {});
+      } else {
+        this._pending.delete(rsp.req_id);
+        clearTimeout(p.timer);
         const e = rspErrorPayload({ error: rsp.error });
         p.reject(cmdError(rsp.cmd, e.code, e.message, e.details, e.suggestion));
       }
       return;
     }
     const ev = frame as Event;
-    // 控制面会话可用信号（desktop note_status → hq.channel:<id> push_direct）；
-    // 不占补发计数、不进业务事件回调。
+    // hq.channel:* 一律吞掉：原始 JSON 严格形状 + 本 socket 已确认源匹配才生效，不占 seq/回调。
     if (ev.topic.startsWith("hq.channel:")) {
-      const code = ev.data.code;
-      if (code === "channel_stopped") {
-        this._silent = true;
-        this._setConsistent(false);
-      } else if (code === "channel_resumed") {
-        // 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
-        void this._resyncInternal("channel_resumed").then(() => {
-          if (this._consistent) this._silent = false;
-        });
+      let rawObj: unknown = null;
+      try { rawObj = JSON.parse(text); } catch { rawObj = null; }
+      const ctrl = parseChannelControl(rawObj);
+      if (ctrl && this._confirmedChannelKey !== null && channelSourceKey(ctrl.channel) === this._confirmedChannelKey) {
+        if (ctrl.code === "channel_stopped") {
+          this._silent = true;
+          this._setConsistent(false);
+        } else if (this._marketOnly) {
+          this._silent = false;
+          if (this._replayRemaining === 0) this._setConsistent(true);
+        } else {
+          void this._resyncInternal("channel_resumed").then(() => {
+            if (this._consistent) this._silent = false;
+          });
+        }
       }
       return;
     }
+    if (this._marketOnly && !/^[^.]+\.(tick|bar):/.test(ev.topic)) return;
     if (ev.seq > this._lastSeq) this._lastSeq = ev.seq;
     if (this._replayRemaining > 0) {
       if (ev.replay) {
@@ -643,16 +898,33 @@ export class PQClient {
     for (const fn of this._eventHandlers) safeCall(fn, ev);
   }
 
-  private _onClose(): void {
+  private _onClose(ev?: { code?: number; reason?: string }): void {
     this._clearPing();
     if (!this._ws) return;
     this._ws = null;
+    const code = ev?.code;
+    const reason = typeof ev?.reason === "string" && ev.reason ? ev.reason : "need_login";
+    const gate = code === 1008
+      ? new GateDeniedError(
+          "unauthorized",
+          reason === "need_login" ? "[need_login] 请先登录 PowerQuant" : `WS 已关闭（1008）：${reason}`,
+          { reason },
+          null,
+        )
+      : null;
+    this._confirmedChannelKey = null;
     for (const p of this._pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new CommandError("unreachable", "WS 已断开", "ws"));
+      p.ackCtl.abort();
+      p.reject(gate ?? new CommandError("unreachable", "WS 已断开", "ws"));
     }
     this._pending.clear();
     this._setConsistent(false);
+    if (gate) {
+      // WS 1008（need_login）：停止自动重连，交调用方重新登录/建新客户端。
+      this._lastGateError = gate;
+      return;
+    }
     this._scheduleReconnect();
   }
 
@@ -684,20 +956,29 @@ export class PQClient {
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       void this.connect(this._topics, this._filter, this._subscriptionChannel)
-        .catch(() => this._scheduleReconnect());
+        .catch((e: unknown) => {
+          // 401/403 身份/权限闸（含握手探活归类）与订阅被拒不循环重连；其余按退避继续。
+          if (e instanceof GateDeniedError || isPermanentSubscribeError(e)) return;
+          this._scheduleReconnect();
+        });
     }, 500);
   }
 
-  private wsRequest(cmd: string, params: Json): Promise<Json> {
+  private wsRequest(
+    cmd: string, params: Json,
+    onAck?: (data: Json, isCurrent?: () => boolean, signal?: AbortSignal) => Promise<Json>,
+  ): Promise<Json> {
     const ws = this._ws;
     if (!ws) return Promise.reject(new CommandError("unreachable", "WS 未连接", cmd));
     const reqId = newReqId();
     return new Promise<Json>((resolve, reject) => {
+      const ackCtl = new AbortController();
       const timer = setTimeout(() => {
         this._pending.delete(reqId);
+        ackCtl.abort();
         reject(new CommandError("timeout", "WS 应答超时", cmd));
       }, this.requestTimeoutMs);
-      this._pending.set(reqId, { resolve, reject, timer });
+      this._pending.set(reqId, { resolve, reject, timer, ackCtl, ...(onAck ? { onAck } : {}) });
       try {
         ws.send(JSON.stringify({ v: ENVELOPE_VERSION, req_id: reqId, cmd, params }));
       } catch (e) {
@@ -722,14 +1003,16 @@ export class PQClient {
     return this._restGetRaw(path, params);
   }
 
-  private async _restGetRaw(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<Json> {
+  private async _restGetRaw(
+    path: string, params?: Record<string, string | number | boolean | null | undefined>, signal?: AbortSignal,
+  ): Promise<Json> {
     const url = new URL(path, `${this.baseUrl}/`);
     if (params) {
       for (const [k, v] of Object.entries(params)) {
         if (v != null) url.searchParams.set(k, String(v));
       }
     }
-    return this._requestHttp(url.toString(), { method: "GET" });
+    return this._requestHttp(url.toString(), { method: "GET", ...(signal ? { signal } : {}) });
   }
 
   private async _restCmd(cmd: string, params: Json): Promise<Json> {
@@ -756,6 +1039,9 @@ export class PQClient {
     let settle!: () => void;
     const done = new Promise<void>((resolve) => { settle = resolve; });
     this._inflight.set(ctl, done);
+    const ext = init.signal;
+    const onExtAbort = (): void => { try { ctl.abort(ext?.reason); } catch { ctl.abort(); } };
+    if (ext) { if (ext.aborted) onExtAbort(); else ext.addEventListener("abort", onExtAbort, { once: true }); }
     const timer = setTimeout(() => {
       try { ctl.abort(new DOMException("请求超时", "TimeoutError")); } catch { ctl.abort(); }
     }, this.requestTimeoutMs);
@@ -814,6 +1100,7 @@ export class PQClient {
       throw cmdError(expect?.cmd ?? str(env.cmd), e.code, e.message, e.details, e.suggestion);
     } finally {
       clearTimeout(timer);
+      ext?.removeEventListener("abort", onExtAbort);
       this._inflight.delete(ctl);
       settle();
     }
@@ -824,13 +1111,24 @@ export class PQClient {
     return this._resyncImpl(this._requireAccount(account), reason);
   }
 
-  private async _resyncInternal(reason: string): Promise<ResyncResult> {
-    return this._resyncImpl(undefined, reason);
+  private async _resyncInternal(
+    reason: string, isCurrent?: () => boolean, signal?: AbortSignal,
+  ): Promise<ResyncResult | undefined> {
+    if (this._marketOnly) {
+      this._marketGapCount += 1;
+      console.warn("[powerquant] 行情缺口无法完整补发，需自行回补", this._subscriptionChannel, reason);
+      return;
+    }
+    return this._resyncImpl(undefined, reason, isCurrent, signal);
   }
 
-  private async _resyncImpl(account: string | undefined, reason: string): Promise<ResyncResult> {
+  private async _resyncImpl(
+    account: string | undefined, reason: string, isCurrent?: () => boolean, signal?: AbortSignal,
+  ): Promise<ResyncResult> {
     this._setConsistent(false);
     const generation = this._syncGeneration;
+    const alive = (): boolean =>
+      generation === this._syncGeneration && !this._closed && !signal?.aborted && (!isCurrent || isCurrent());
     const failed: string[] = [];
     const errors: Record<string, string> = {};
     const qparams = account !== undefined ? { account } : undefined;
@@ -846,7 +1144,7 @@ export class PQClient {
     ] as const;
     await Promise.all(paths.map(async ([key, path, field, keys]) => {
       try {
-        snapshot[key] = rowsOf(await this._restGetRaw(path, qparams), field, keys, path);
+        snapshot[key] = rowsOf(await this._restGetRaw(path, qparams, signal), field, keys, path);
       } catch (e) {
         failed.push(key); // 三路任一失败 → 不一致态（不吞失败）
         errors[key] = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
@@ -856,10 +1154,13 @@ export class PQClient {
     const ok = failed.length === 0;
     snapshot.ts_client = Date.now();
     snapshot.partial = !ok;
-    if (generation !== this._syncGeneration || this._closed) return snapshot as unknown as ResyncResult;
+    if (!alive()) return snapshot as unknown as ResyncResult;
     const typed = snapshot as unknown as ResyncResult;
-    for (const fn of this._resyncHandlers) await fn(typed);
-    if (generation === this._syncGeneration && !this._closed) this._setConsistent(ok);
+    for (const fn of this._resyncHandlers) {
+      if (!alive()) return typed;
+      await fn(typed);
+    }
+    if (alive()) this._setConsistent(ok);
     return typed;
   }
 

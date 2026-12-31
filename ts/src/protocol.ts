@@ -18,6 +18,7 @@ export const ERROR_CODES = [
   "unreachable", "timeout", "malformed", "risk_rejected", "write_mode", "whitelist",
   "meta_missing", "empty", "confirmation_required", "rate_limited", "account_invalid",
   "trading_session_offline", "unauthorized", "forbidden", "unsupported", "inconsistent",
+  "subscription_limit",
 ] as const;
 /** canonical 14 档周期（与契约词表一致）。 */
 export const PERIODS = [
@@ -142,6 +143,63 @@ export function wsSubprotocols(token?: string): string[] {
   const protocols = [WS_PROTOCOL];
   if (token) protocols.push(`${WS_TOKEN_PREFIX}${b64urlNoPad(token)}`);
   return protocols;
+}
+
+const SHORT_STOCK_TYPES: Record<string, string> = {
+  stock1: "stock-local1", stock2: "stock-local2", stock3: "market01", stock4: "qmt",
+};
+const PUBLIC_MD_REFS: Record<string, string> = {
+  "stock1:default": "stock-local1:default", "stock2:default": "stock-local2:default",
+  "stock3:default": "market01:default", "stock4:default": "qmt:default",
+};
+const ACTIVE_MD_TYPES = new Set(["ctp", "pq", "stock-local1", "stock-local2", "market01", "qmt"]);
+const LEGACY_MD_REFS: Record<string, string> = {
+  "pq-official": "pq:default", "pq:pq-official": "pq:default",
+  "official": "pq:default", "pq:official": "pq:default",
+  "ctp-default": "ctp:default", "ctp:ctp-default": "ctp:default",
+};
+
+/** 桌面 `instance_key_str` 同源归一（只查自有键）：剥 md: → 短类型展开 → canonical_channel_ref（二次 trim/剥 md:/别名）→ 活跃裸类型补 default。 */
+export function channelSourceKey(raw: string): string {
+  const hasOwn = (obj: Record<string, string>, k: string): boolean => Object.prototype.hasOwnProperty.call(obj, k);
+  const t = raw.trim();
+  let inner = t.startsWith("md:") ? t.slice(3) : t;
+  const colon = inner.indexOf(":");
+  const head = colon >= 0 ? inner.slice(0, colon) : inner;
+  if (hasOwn(SHORT_STOCK_TYPES, head)) {
+    inner = colon >= 0 ? `${SHORT_STOCK_TYPES[head]}:${inner.slice(colon + 1)}` : `${SHORT_STOCK_TYPES[head]}:default`;
+  }
+  let inner2 = inner.trim();
+  if (inner2.startsWith("md:")) inner2 = inner2.slice(3);
+  const pub = inner2.startsWith("md:") ? inner2.slice(3) : inner2;
+  const mapped = hasOwn(PUBLIC_MD_REFS, pub)
+    ? PUBLIC_MD_REFS[pub]
+    : (hasOwn(LEGACY_MD_REFS, inner2) ? LEGACY_MD_REFS[inner2] : inner2);
+  const cid = mapped.includes(":") ? `md:${mapped}` : mapped;
+  if (!cid.includes(":") && ACTIVE_MD_TYPES.has(cid)) return `md:${cid}:default`;
+  return cid;
+}
+
+/** 原始 JSON 直投控制严格形状：合法返回 { channel, code }，否则 null（hq.channel:* 一律不进业务面）。 */
+export function parseChannelControl(
+  raw: unknown,
+): { channel: string; code: "channel_stopped" | "channel_resumed" } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Json;
+  if (obj.type !== "event" || typeof obj.topic !== "string" || !obj.topic.startsWith("hq.channel:")) return null;
+  const ch = obj.topic.slice("hq.channel:".length);
+  const data = obj.data;
+  if (
+    !ch || obj.seq !== 0 || obj.replay !== true ||
+    !data || typeof data !== "object" || Array.isArray(data)
+  ) return null;
+  const d = data as Json;
+  const code = d.code;
+  if ((code !== "channel_stopped" && code !== "channel_resumed") || typeof d.channel !== "string" || !d.channel.trim()) return null;
+  // 重复 md: 前缀非合法三段 gateway id（桌面 session.rs resolve_md_channel 拒收）。
+  if (ch.trim().startsWith("md:md:") || d.channel.trim().startsWith("md:md:")) return null;
+  if (channelSourceKey(ch) !== channelSourceKey(d.channel)) return null;
+  return { channel: ch, code };
 }
 
 /** 入站帧解析（fail-visible：非 JSON / 未知 type / 畸形数值 → null）。 */

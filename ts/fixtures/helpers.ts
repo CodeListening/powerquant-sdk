@@ -103,15 +103,28 @@ export class FakeWS {
   protocols: string[];
   onopen: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent<string>) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   autoReply: ((cmd: string) => Json) | null = null;
 
-  constructor(readonly url: string, protocols?: string | string[]) {
+  constructor(
+    readonly url: string,
+    protocols?: string | string[],
+    readonly mode: "open" | "reject" = "open",
+  ) {
     this.protocols = protocols === undefined
       ? []
       : Array.isArray(protocols) ? [...protocols] : [protocols];
-    queueMicrotask(() => this.onopen?.(new Event("open")));
+    queueMicrotask(() => {
+      if (this.mode === "reject") {
+        // 握手被拒且不可读（浏览器不暴露 HTTP 状态）→ 无法 onopen
+        this.readyState = 3;
+        this.onerror?.();
+        this.onclose?.();
+        return;
+      }
+      this.onopen?.(new Event("open"));
+    });
   }
 
   send(data: string): void {
@@ -127,6 +140,13 @@ export class FakeWS {
     this.closed = true;
     this.readyState = 3;
     this.onclose?.();
+  }
+
+  /** 以指定关闭码/原因触发 onclose（如 1008 need_login）。 */
+  closeWith(code: number, reason: string): void {
+    this.closed = true;
+    this.readyState = 3;
+    this.onclose?.({ code, reason });
   }
 
   emit(frame: Json): void {

@@ -64,6 +64,7 @@ ERROR_CODES: tuple[str, ...] = (
     "forbidden",
     "unsupported",
     "inconsistent",
+    "subscription_limit",
 )
 
 
@@ -215,6 +216,68 @@ class Event:
         """symbol 段（bar 主题为 ``<symbol>:<period>`` 的 symbol 部分）。"""
         _, _, rest = self.topic.partition(":")
         return rest.split(":", 1)[0]
+
+
+_SHORT_STOCK_TYPES = {"stock1": "stock-local1", "stock2": "stock-local2", "stock3": "market01", "stock4": "qmt"}
+_PUBLIC_MD_REFS = {f"{k}:default": f"{v}:default" for k, v in _SHORT_STOCK_TYPES.items()}
+_ACTIVE_MD_TYPES = frozenset({"ctp", "pq", "stock-local1", "stock-local2", "market01", "qmt"})
+_LEGACY_MD_REFS = {
+    "pq-official": "pq:default",
+    "pq:pq-official": "pq:default",
+    "official": "pq:default",
+    "pq:official": "pq:default",
+    "ctp-default": "ctp:default",
+    "ctp:ctp-default": "ctp:default",
+}
+
+
+def channel_source_key(raw: str) -> str:
+    """桌面 ``instance_key_str`` 同源归一：剥 md: → 短类型展开 → canonical_channel_ref（二次 trim/剥 md:/别名）→ 活跃裸类型补 default。"""
+    t = raw.strip()
+    inner = t[3:] if t.startswith("md:") else t
+    head, sep, label = inner.partition(":")
+    if head in _SHORT_STOCK_TYPES:
+        inner = f"{_SHORT_STOCK_TYPES[head]}:{label}" if sep else f"{_SHORT_STOCK_TYPES[head]}:default"
+    inner2 = inner.strip()
+    inner2 = inner2[3:] if inner2.startswith("md:") else inner2
+    pub = inner2[3:] if inner2.startswith("md:") else inner2
+    mapped = _PUBLIC_MD_REFS.get(pub) or _LEGACY_MD_REFS.get(inner2, inner2)
+    cid = f"md:{mapped}" if ":" in mapped else mapped
+    if ":" not in cid and cid in _ACTIVE_MD_TYPES:
+        return f"md:{cid}:default"
+    return cid
+
+
+def control_envelope(raw: Any) -> tuple[str, str] | None:
+    """原始 JSON 直投控制严格形状：合法返回 ``(topic 通道后缀, code)``，否则 None（调用方一律吞掉控制主题）。"""
+    if not isinstance(raw, dict) or raw.get("type") != "event":
+        return None
+    topic = raw.get("topic")
+    if not isinstance(topic, str) or not topic.startswith("hq.channel:"):
+        return None
+    seq = raw.get("seq")
+    data = raw.get("data")
+    ch = topic[len("hq.channel:"):]
+    if (
+        not ch
+        or "seq" not in raw
+        or isinstance(seq, bool)
+        or not isinstance(seq, int)
+        or seq != 0
+        or raw.get("replay") is not True
+        or not isinstance(data, dict)
+    ):
+        return None
+    code = data.get("code")
+    data_ch = data.get("channel")
+    if code not in ("channel_stopped", "channel_resumed") or not isinstance(data_ch, str) or not data_ch.strip():
+        return None
+    # 重复 md: 前缀非合法三段 gateway id（桌面 session.rs resolve_md_channel 拒收）。
+    if ch.strip().startswith("md:md:") or data_ch.strip().startswith("md:md:"):
+        return None
+    if channel_source_key(ch) != channel_source_key(data_ch):
+        return None
+    return ch, code
 
 
 def _bad_frame(reason: str) -> None:

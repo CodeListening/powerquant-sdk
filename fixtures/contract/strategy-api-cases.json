@@ -2,7 +2,7 @@
   "$": "Strategy API v1 命令/应答契约向量（凭证身份两案：hello 无身份、source=strategy:<token-id>、token 命令、subscribe.filter；place_order 必填 sync_ticket：字符串/对象显式占位符 __SYNC_TICKET__ 由真分发测试映射真实签发票据，原样无票向量单独拒单；`__SIM1_ORDER_ID__` 占位符映射当前 sim1 非终态首单 order_id，用于 get_order/cancel_order 归属向量）。消费方：crates/server/src/ws/tests.rs（strategy_api_contract_cases，include_str 真分发断言）与 ui/tests/strategyApi.spec.ts（fs 读取，形状/词表镜像）。权威语义：docs/凭证身份与订阅修改方案.md、docs/统一SDK-Gateway-Model规格.md §7 与 docs/strategy-api/。",
   "$fields": {
     "id": "用例标识",
-    "setup": "分发前置态：hello=已验签连接（ma token） | plain=已验签只读连接 | idem-replay=同键同身份重放 | idem-conflict=同键跨 token | auth-no-token=无凭证 | auth-readonly=只读凭证 | auth-admin=admin 凭证",
+    "setup": "分发前置态：hello=已验签连接（ma token） | plain=已验签交易连接 | plain-empty=无授权账户 trade 票 | plain-restricted=有授权账户的受限 trade 票 | idem-replay=同键同身份重放 | idem-conflict=同键跨 token | auth-no-token=无凭证 | auth-bad-token=坏票 | auth-readonly=只读凭证 | auth-admin=admin 凭证 | iso-*=隔离离线引擎 setup（R10：策略/限额/范围/历史零根与 meta/刷新）",
     "frame": "线上帧（请求信封 {v,req_id,cmd,params}；kind=event 为事件形状样例不分发）；字符串占位符 `__SIM1_ORDER_ID__` 绑定 sim1 在挂/非终态首单号",
     "expect_ok": "分发后 Rsp.ok 期望（event 形状样例恒 null）",
     "expect_code": "失败时 error.code 期望",
@@ -11,7 +11,17 @@
     "expect_data_keys": "成功时 data 必含键",
     "expect_details_keys": "失败时 error.details 必含键（§6：无能力/无数据须带请求参数与原因；合法零行列表以 note 注记）",
     "expect_data_note_contains": "成功时 data.note 或 data.meta.note 须包含的子串（合法零行列表显式注记）",
-    "expect_note": "判别要点"
+    "expect_note": "判别要点",
+    "expect_data_keys_exact": "成功时 data 顶层键精确集合（含空集；R10）",
+    "expect_data_absent": "成功时 data 顶层禁键列表（R10）",
+    "expect_data_values": "成功时 data 逐键值子集断言（对象深子集；R10）",
+    "expect_pointer_keys_exact": "成功时按 JSON Pointer 精确断言对象键集（如 /meta、/md_permission；R10）",
+    "expect_details_keys_exact": "失败时 error.details 键精确集合（含空集；R10）",
+    "expect_details_absent": "失败时 error.details 禁键列表（R10）",
+    "expect_details_values": "失败时 error.details 逐键值子集断言（R10）",
+    "expect_msg_not_contains": "失败时 error.message 禁含子串列表（R10）",
+    "expect_http_status": "REST HTTP 状态码（401/403/200 同源；R10）",
+    "expect_transport": "传输面：rest 或 ws（R10）"
   },
   "rsp_error_details_samples": [
     {
@@ -38,6 +48,458 @@
         "client_order_id",
         "query_cmd",
         "cause"
+      ]
+    },
+    {
+      "$": "401 unauthorized 平台锁定（有效首方票）：{reason:need_login,scope:market_data} + [need_login] 前缀（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s401",
+        "cmd": "get_md_permission_policy",
+        "ok": false,
+        "error": {
+          "code": "unauthorized",
+          "message": "[need_login] 请先登录 PowerQuant",
+          "suggestion": "请先扫码登录 PowerQuant 账号",
+          "details": {
+            "reason": "need_login",
+            "scope": "market_data"
+          }
+        }
+      },
+      "expect_code": "unauthorized",
+      "expect_details_keys": [
+        "reason",
+        "scope"
+      ],
+      "expect_details_forbidden": [
+        "code",
+        "retry_after_ms",
+        "retry_after",
+        "channel",
+        "op"
+      ]
+    },
+    {
+      "$": "403 forbidden pq 撤权 scope_denied：仅 {reason,scope:md:api,channel,op}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s403",
+        "cmd": "md_subscribe",
+        "ok": false,
+        "error": {
+          "code": "forbidden",
+          "message": "[scope_denied] 当前账号未开通行情服务（md:api）",
+          "suggestion": "当前账号未开通行情服务，请到 pq-accounts 开通后重试",
+          "details": {
+            "reason": "scope_denied",
+            "scope": "md:api",
+            "channel": "md:pq:default",
+            "op": "md_subscribe"
+          }
+        }
+      },
+      "expect_code": "forbidden",
+      "expect_details_keys": [
+        "reason",
+        "scope",
+        "channel",
+        "op"
+      ],
+      "expect_details_forbidden": [
+        "kind",
+        "limit_type",
+        "retry_after_ms",
+        "retry_after"
+      ]
+    },
+    {
+      "$": "403 forbidden 缺票据 permit_required：仅 {scope:market_data,reason:permit_required}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s403b",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "forbidden",
+          "message": "[permit_required] 缺少取数票据",
+          "details": {
+            "scope": "market_data",
+            "reason": "permit_required"
+          }
+        }
+      },
+      "expect_code": "forbidden",
+      "expect_details_keys": [
+        "scope",
+        "reason"
+      ],
+      "expect_details_forbidden": [
+        "kind",
+        "retry_after_ms",
+        "retry_after"
+      ]
+    },
+    {
+      "$": "403 forbidden 票据错配 permit_mismatch：{scope:market_data,reason,op,kind,channel}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s403c",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "forbidden",
+          "message": "[permit_mismatch] 取数票据与请求不匹配",
+          "details": {
+            "scope": "market_data",
+            "reason": "permit_mismatch",
+            "op": "get_bars",
+            "kind": "kline",
+            "channel": "md:pq:default"
+          }
+        }
+      },
+      "expect_code": "forbidden",
+      "expect_details_keys": [
+        "scope",
+        "reason",
+        "op",
+        "kind",
+        "channel"
+      ],
+      "expect_details_forbidden": [
+        "retry_after_ms",
+        "retry_after"
+      ]
+    },
+    {
+      "$": "200 unreachable 策略不可用 policy_unavailable：{scope:market_data,reason,op,channel}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200a",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "unreachable",
+          "message": "[policy_unavailable] 行情策略不可用",
+          "details": {
+            "scope": "market_data",
+            "reason": "policy_unavailable",
+            "op": "get_bars",
+            "channel": "md:pq:default"
+          }
+        }
+      },
+      "expect_code": "unreachable",
+      "expect_details_keys": [
+        "scope",
+        "reason",
+        "op",
+        "channel"
+      ],
+      "expect_details_forbidden": [
+        "retry_after_ms",
+        "retry_after",
+        "limit_type"
+      ]
+    },
+    {
+      "$": "200 unreachable 策略变更 policy_changed：批次 {scope,reason,op,channel?}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200b",
+        "cmd": "md_subscribe",
+        "ok": false,
+        "error": {
+          "code": "unreachable",
+          "message": "[policy_changed] 策略已变更，请重试",
+          "details": {
+            "scope": "market_data",
+            "reason": "policy_changed",
+            "op": "md_subscribe",
+            "channel": "md:pq:default"
+          }
+        }
+      },
+      "expect_code": "unreachable",
+      "expect_details_keys": [
+        "scope",
+        "reason",
+        "op",
+        "channel"
+      ],
+      "expect_details_forbidden": [
+        "retry_after_ms",
+        "retry_after"
+      ]
+    },
+    {
+      "$": "200 unreachable 预占过期 reservation_expired（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200c",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "unreachable",
+          "message": "[reservation_expired] 预占已过期",
+          "details": {
+            "scope": "market_data",
+            "reason": "reservation_expired",
+            "op": "get_bars",
+            "channel": "md:pq:default"
+          }
+        }
+      },
+      "expect_code": "unreachable",
+      "expect_details_keys": [
+        "scope",
+        "reason",
+        "op",
+        "channel"
+      ],
+      "expect_details_forbidden": [
+        "retry_after_ms",
+        "retry_after"
+      ]
+    },
+    {
+      "$": "200 unreachable 单写冲突 second_writer：{scope:market_data,reason}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200d",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "unreachable",
+          "message": "[second_writer] 同目录已有写者",
+          "details": {
+            "scope": "market_data",
+            "reason": "second_writer"
+          }
+        }
+      },
+      "expect_code": "unreachable",
+      "expect_details_keys": [
+        "scope",
+        "reason"
+      ],
+      "expect_details_forbidden": [
+        "retry_after_ms",
+        "retry_after",
+        "channel",
+        "op"
+      ]
+    },
+    {
+      "$": "200 rate_limited QPS：{M,P,R,limit_type:qps,limit}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200e",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "rate_limited",
+          "message": "[rate_limited] 行情请求过于频繁",
+          "details": {
+            "scope": "market_data",
+            "policy_version": 1,
+            "limit_type": "qps",
+            "op": "get_bars",
+            "kind": "kline",
+            "channel": "md:pq:default",
+            "limit": 2,
+            "retry_after_ms": 500,
+            "retry_after": 1
+          }
+        }
+      },
+      "expect_code": "rate_limited",
+      "expect_details_keys": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "op",
+        "kind",
+        "channel",
+        "limit",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_forbidden": [
+        "used",
+        "day",
+        "day_limit",
+        "reason"
+      ]
+    },
+    {
+      "$": "200 rate_limited 每日限额：{M,P,R,limit_type:daily,day,day_limit,used}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200f",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "rate_limited",
+          "message": "[rate_limited] 今日行情额度已用尽",
+          "details": {
+            "scope": "market_data",
+            "policy_version": 1,
+            "limit_type": "daily",
+            "op": "get_bars",
+            "kind": "kline",
+            "channel": "md:pq:default",
+            "day": "2026-12-30",
+            "day_limit": 1000,
+            "used": 1000,
+            "retry_after_ms": 1000,
+            "retry_after": 1
+          }
+        }
+      },
+      "expect_code": "rate_limited",
+      "expect_details_keys": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "op",
+        "kind",
+        "channel",
+        "day",
+        "day_limit",
+        "used",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_forbidden": [
+        "reason",
+        "limit"
+      ]
+    },
+    {
+      "$": "200 rate_limited 账本不可用 quota_ledger：带 reason 与 day/day_limit，禁 used（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200g",
+        "cmd": "get_bars",
+        "ok": false,
+        "error": {
+          "code": "rate_limited",
+          "message": "[rate_limited] 配额账本不可用",
+          "details": {
+            "scope": "market_data",
+            "policy_version": 1,
+            "limit_type": "quota_ledger",
+            "reason": "quota_ledger_unavailable",
+            "op": "get_bars",
+            "kind": "kline",
+            "channel": "md:pq:default",
+            "day": "2026-12-30",
+            "day_limit": 1000,
+            "retry_after_ms": 1000,
+            "retry_after": 1
+          }
+        }
+      },
+      "expect_code": "rate_limited",
+      "expect_details_keys": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "reason",
+        "day",
+        "day_limit",
+        "op",
+        "kind",
+        "channel",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_forbidden": [
+        "used",
+        "limit"
+      ]
+    },
+    {
+      "$": "200 rate_limited 刷新在途特例：仅 {reason:refresh_inflight,op:instruments_pq_refresh}（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200h",
+        "cmd": "instruments_pq_refresh",
+        "ok": false,
+        "error": {
+          "code": "rate_limited",
+          "message": "pq 合约表强制刷新进行中（已有刷新在跑，请稍后重试）",
+          "details": {
+            "reason": "refresh_inflight",
+            "op": "instruments_pq_refresh"
+          }
+        }
+      },
+      "expect_code": "rate_limited",
+      "expect_details_keys": [
+        "reason",
+        "op"
+      ],
+      "expect_details_forbidden": [
+        "scope",
+        "limit_type",
+        "retry_after_ms",
+        "retry_after",
+        "used"
+      ]
+    },
+    {
+      "$": "200 subscription_limit：{M,P,limit_type:subscription,limit,used_symbols,requested_new_symbols,channel?,op?}，禁 kind 与 retry（§3.2）",
+      "frame": {
+        "v": 1,
+        "type": "rsp",
+        "req_id": "c-s200i",
+        "cmd": "md_subscribe",
+        "ok": false,
+        "error": {
+          "code": "subscription_limit",
+          "message": "[subscription_limit] 订阅品种数超出上限",
+          "details": {
+            "scope": "market_data",
+            "policy_version": 1,
+            "limit_type": "subscription",
+            "limit": 200,
+            "used_symbols": 200,
+            "requested_new_symbols": 1,
+            "channel": "md:pq:default",
+            "op": "md_subscribe"
+          }
+        }
+      },
+      "expect_code": "subscription_limit",
+      "expect_details_keys": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "limit",
+        "used_symbols",
+        "requested_new_symbols",
+        "channel",
+        "op"
+      ],
+      "expect_details_forbidden": [
+        "kind",
+        "retry_after_ms",
+        "retry_after"
       ]
     }
   ],
@@ -427,7 +889,11 @@
       "expect_ok": false,
       "expect_code": "malformed",
       "expect_msg_contains": "不再接受 source",
-      "expect_details_keys": ["account", "op", "reason"],
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason"
+      ],
       "expect_note": "W-9 source=null 拒收：无票亦先 malformed（票据门之前），不占幂等键、不落单、无风控预留、无柜台调用"
     },
     {
@@ -452,7 +918,11 @@
       "expect_ok": false,
       "expect_code": "malformed",
       "expect_msg_contains": "不再接受 source",
-      "expect_details_keys": ["account", "op", "reason"],
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason"
+      ],
       "expect_note": "W-9 source=等于本人拒收：来源由服务端按凭证绑定，零副作用"
     },
     {
@@ -477,7 +947,11 @@
       "expect_ok": false,
       "expect_code": "malformed",
       "expect_msg_contains": "不再接受 source",
-      "expect_details_keys": ["account", "op", "reason"],
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason"
+      ],
       "expect_note": "W-9 source=冒名他人拒收：无改绑/无 strategy.source_self_report 审计，零副作用"
     },
     {
@@ -496,13 +970,19 @@
           "price": 3200.0,
           "volume": 1,
           "client_order_id": "ma-cross/20261214/w9-source-rejected",
-          "source": {"declared": "manual"}
+          "source": {
+            "declared": "manual"
+          }
         }
       },
       "expect_ok": false,
       "expect_code": "malformed",
       "expect_msg_contains": "不再接受 source",
-      "expect_details_keys": ["account", "op", "reason"],
+      "expect_details_keys": [
+        "account",
+        "op",
+        "reason"
+      ],
       "expect_note": "W-9 source=对象等非字符串一律 malformed 拒收（Option<Value> 探测键存在），零副作用"
     },
     {
@@ -1042,7 +1522,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 证券宇宙查询",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1086,7 +1566,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 财务资料查询",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1110,7 +1590,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 除权除息查询",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1148,7 +1628,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 F10 资料查询",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1505,7 +1985,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 get_bars",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1532,7 +2012,7 @@
       },
       "expect_ok": false,
       "expect_code": "unsupported",
-      "expect_msg_contains": "[unsupported]",
+      "expect_msg_contains": "不支持 get_detail kind=",
       "expect_details_keys": [
         "channel",
         "op",
@@ -1663,6 +2143,818 @@
         "permissions"
       ],
       "expect_note": "发现面三档可见（admin）：accounts 全量含停用账户，permissions.visible_scopes 含 admin"
+    },
+    {
+      "id": "instruments-refresh-rejects-unknown-key",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-ir1",
+        "cmd": "instruments_refresh",
+        "params": {
+          "url": "http://evil.example.invalid/ins.json"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "空对象",
+      "expect_details_keys_exact": [],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 A4：instruments_refresh 严格空对象 {}，未知键/客户端指定来源拒 malformed（业务 200 信封）"
+    },
+    {
+      "id": "instruments-refresh-rejects-non-object",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-ir2",
+        "cmd": "instruments_refresh",
+        "params": "auto"
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "空对象",
+      "expect_details_keys_exact": [],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 A4：instruments_refresh 非对象参数拒 malformed"
+    },
+    {
+      "id": "instruments-pq-refresh-rejects-unknown-key",
+      "setup": "auth-admin",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-pqr1",
+        "cmd": "instruments_pq_refresh",
+        "params": {
+          "source": "collection"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "空对象",
+      "expect_details_keys_exact": [],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 A4：instruments_pq_refresh 严格空对象 {}，未知键拒"
+    },
+    {
+      "id": "get-md-permission-policy-rejects-unknown-key",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-mpp1",
+        "cmd": "get_md_permission_policy",
+        "params": {
+          "channel": "md:pq:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "空对象",
+      "expect_details_keys_exact": [],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 A4：get_md_permission_policy 严格空对象 {}，未知键拒"
+    },
+    {
+      "id": "get-md-permission-policy-rejects-non-object",
+      "setup": "plain",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-mpp2",
+        "cmd": "get_md_permission_policy",
+        "params": []
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "空对象",
+      "expect_details_keys_exact": [],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 A4：get_md_permission_policy 非对象参数拒 malformed"
+    },
+    {
+      "id": "subscribe-filter-empty-array-restricted",
+      "setup": "plain-restricted",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-sub-empty",
+        "cmd": "subscribe",
+        "params": {
+          "topics": [
+            "order:*"
+          ],
+          "filter": {
+            "account": []
+          }
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "malformed",
+      "expect_msg_contains": "不能为空数组",
+      "expect_http_status": 200,
+      "expect_transport": "ws",
+      "expect_note": "R10 A1：有授权账户的受限 trade 票显式 filter.account=[] 须在授权域展开前 malformed 拒，不得当通配"
+    },
+    {
+      "id": "auth-bad-ticket-unauthorized",
+      "setup": "auth-bad-token",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-bad-ticket",
+        "cmd": "get_md_permission_policy",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "unauthorized",
+      "expect_msg_not_contains": [
+        "need_login"
+      ],
+      "expect_details_keys_exact": [],
+      "expect_http_status": 401,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：坏票 401 不带 need_login 前缀或 reason；鉴权早拒"
+    },
+    {
+      "id": "md-permission-policy-need-login",
+      "setup": "iso-offline",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-need-login",
+        "cmd": "get_md_permission_policy",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "unauthorized",
+      "expect_msg_contains": "[need_login]",
+      "expect_msg_contains_all": [
+        "请先登录 PowerQuant"
+      ],
+      "expect_details_keys_exact": [
+        "reason",
+        "scope"
+      ],
+      "expect_details_values": {
+        "reason": "need_login",
+        "scope": "market_data"
+      },
+      "expect_http_status": 401,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：有效首方票但平台锁定 401 {reason:need_login,scope:market_data} + [need_login] 前缀"
+    },
+    {
+      "id": "md-permission-policy-no-policy",
+      "setup": "iso-no-policy",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-no-policy",
+        "cmd": "get_md_permission_policy",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "unreachable",
+      "expect_details_keys_exact": [
+        "scope",
+        "reason",
+        "op"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "reason": "policy_unavailable",
+        "op": "get_md_permission_policy"
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：无有效策略查询命令拒 policy_unavailable，禁 channel，业务 200"
+    },
+    {
+      "id": "md-status-no-policy-zero-summary",
+      "setup": "iso-no-policy",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-no-policy-status",
+        "cmd": "get_md_status",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "md_permission"
+      ],
+      "expect_pointer_keys_exact": {
+        "/md_permission": [
+          "policy_version",
+          "qps_per_sec",
+          "day_limit",
+          "day_used",
+          "subscription_symbol_limit",
+          "used_symbols"
+        ]
+      },
+      "expect_data_values": {
+        "md_permission": {
+          "policy_version": 0,
+          "qps_per_sec": 0,
+          "day_limit": 0,
+          "day_used": 0,
+          "subscription_symbol_limit": 0,
+          "used_symbols": 0
+        }
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.1：无策略时摘要额度哨兵为零且严格六键"
+    },
+    {
+      "id": "md-permission-policy-ok",
+      "setup": "iso-policy-v1",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-policy-ok",
+        "cmd": "get_md_permission_policy",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "policy",
+        "pending",
+        "source",
+        "policy_version",
+        "qps_per_sec",
+        "day",
+        "day_used",
+        "day_limit",
+        "subscription_symbol_limit",
+        "used_symbols",
+        "last_fetch_ms",
+        "last_fetch_ok",
+        "last_reject_reason"
+      ],
+      "expect_data_keys_exact": [
+        "policy",
+        "pending",
+        "source",
+        "policy_version",
+        "qps_per_sec",
+        "day",
+        "day_used",
+        "day_limit",
+        "subscription_symbol_limit",
+        "used_symbols",
+        "last_fetch_ms",
+        "last_fetch_ok",
+        "last_reject_reason"
+      ],
+      "expect_data_values": {
+        "policy": {
+          "policy_version": 1,
+          "qps_per_sec": 4,
+          "daily_limit": 123,
+          "subscription_symbol_limit": 9,
+          "effective_at_ms": 0
+        },
+        "pending": null,
+        "source": "server",
+        "policy_version": 1,
+        "qps_per_sec": 4,
+        "day_limit": 123,
+        "subscription_symbol_limit": 9,
+        "used_symbols": 0,
+        "last_fetch_ok": true,
+        "last_reject_reason": null
+      },
+      "expect_data_absent": [
+        "qps_burst"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.1：get_md_permission_policy 成功 13 键精确；policy 五键 P；无 qps_burst"
+    },
+    {
+      "id": "md-status-policy-six-keys",
+      "setup": "iso-policy-v1",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-status-six",
+        "cmd": "get_md_status",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "md_permission"
+      ],
+      "expect_pointer_keys_exact": {
+        "/md_permission": [
+          "policy_version",
+          "qps_per_sec",
+          "day_limit",
+          "day_used",
+          "subscription_symbol_limit",
+          "used_symbols"
+        ]
+      },
+      "expect_data_values": {
+        "md_permission": {
+          "policy_version": 1,
+          "qps_per_sec": 4,
+          "day_limit": 123,
+          "day_used": 0,
+          "subscription_symbol_limit": 9,
+          "used_symbols": 0
+        }
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.1：status/get_md_status/诊断的 md_permission 严格 6 键且与策略命令一致"
+    },
+    {
+      "id": "md-scope-denied-pq-revoked",
+      "setup": "iso-scope-denied",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-scope",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "md:pq:default",
+          "symbols": [
+            "au2612.SHFE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "forbidden",
+      "expect_msg_contains": "[scope_denied]",
+      "expect_details_keys_exact": [
+        "reason",
+        "scope",
+        "channel",
+        "op"
+      ],
+      "expect_details_values": {
+        "reason": "scope_denied",
+        "scope": "md:api",
+        "channel": "md:pq:default",
+        "op": "md_subscribe"
+      },
+      "expect_http_status": 403,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：pq 撤 md:api 仅 {reason:scope_denied,scope:md:api,channel,op}，403 不带登录提示"
+    },
+    {
+      "id": "md-subscription-limit",
+      "setup": "iso-sub-limit",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-sub-limit",
+        "cmd": "md_subscribe",
+        "params": {
+          "channel": "md:ctp:default",
+          "symbols": [
+            "AP2701.CZCE",
+            "AP2703.CZCE"
+          ]
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "subscription_limit",
+      "expect_details_keys_exact": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "limit",
+        "used_symbols",
+        "requested_new_symbols",
+        "channel",
+        "op"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "policy_version": 1,
+        "limit_type": "subscription",
+        "limit": 1,
+        "used_symbols": 0,
+        "requested_new_symbols": 2,
+        "channel": "md:ctp:default",
+        "op": "md_subscribe"
+      },
+      "expect_details_absent": [
+        "kind",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：subscription_limit 带 limit/used_symbols/requested_new_symbols，禁 kind 与 retry"
+    },
+    {
+      "id": "md-qps-limit",
+      "setup": "iso-qps-limit",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-qps",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "au2612.SHFE",
+          "period": "D1",
+          "channel": "md:pq:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "rate_limited",
+      "expect_details_keys_exact": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "op",
+        "kind",
+        "channel",
+        "limit",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "policy_version": 1,
+        "limit_type": "qps",
+        "op": "get_bars",
+        "kind": "kline",
+        "channel": "md:pq:default",
+        "limit": 1
+      },
+      "expect_details_absent": [
+        "used",
+        "reason"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：qps 限 {M,P,R,limit_type:qps,limit}；R 含 op/kind/channel/retry_after_ms/retry_after"
+    },
+    {
+      "id": "md-daily-limit",
+      "setup": "iso-daily-limit",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-daily",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "au2612.SHFE",
+          "period": "D1",
+          "channel": "md:pq:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "rate_limited",
+      "expect_details_keys_exact": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "op",
+        "kind",
+        "channel",
+        "day",
+        "day_limit",
+        "used",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "policy_version": 1,
+        "limit_type": "daily",
+        "op": "get_bars",
+        "kind": "kline",
+        "channel": "md:pq:default",
+        "day_limit": 1,
+        "used": 1
+      },
+      "expect_details_absent": [
+        "reason"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：daily 限 {M,P,R,limit_type:daily,day,day_limit,used}"
+    },
+    {
+      "id": "md-quota-ledger",
+      "setup": "iso-quota-ledger",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-ledger",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "au2612.SHFE",
+          "period": "D1",
+          "channel": "md:pq:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "rate_limited",
+      "expect_details_keys_exact": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "reason",
+        "day",
+        "day_limit",
+        "op",
+        "kind",
+        "channel",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "policy_version": 1,
+        "limit_type": "quota_ledger",
+        "reason": "quota_ledger_unavailable",
+        "day_limit": 123,
+        "op": "get_bars",
+        "kind": "kline",
+        "channel": "md:pq:default"
+      },
+      "expect_details_absent": [
+        "used"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：quota_ledger 账本错误 {M,P,R,limit_type:quota_ledger,reason:quota_ledger_unavailable,day,day_limit}，禁 used"
+    },
+    {
+      "id": "get-bars-meta-ok",
+      "setup": "iso-history-meta",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-meta-ok",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "000001.SZ",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "symbol",
+        "period",
+        "actual_begin_ts",
+        "actual_end_ts",
+        "ts_convention",
+        "bars",
+        "meta"
+      ],
+      "expect_data_keys_exact": [
+        "symbol",
+        "period",
+        "actual_begin_ts",
+        "actual_end_ts",
+        "ts_convention",
+        "bars",
+        "meta"
+      ],
+      "expect_pointer_keys_exact": {
+        "/meta": [
+          "source",
+          "actual_begin_ts",
+          "actual_end_ts",
+          "gaps",
+          "remote",
+          "loading",
+          "partial"
+        ]
+      },
+      "expect_data_values": {
+        "symbol": "000001.SZ",
+        "period": "D1",
+        "meta": {
+          "source": "server",
+          "remote": "md:stock1:default",
+          "loading": false,
+          "partial": false,
+          "gaps": []
+        }
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.3：有根成功 7 键 + meta 精确键（成功无 remote_error/note），不附 forming"
+    },
+    {
+      "id": "get-bars-loading",
+      "setup": "iso-history-loading",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-loading",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "000004.SZ",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "timeout",
+      "expect_details_keys_exact": [
+        "symbol",
+        "period",
+        "begin_date",
+        "end_date",
+        "limit",
+        "channel",
+        "op",
+        "reason",
+        "loading",
+        "partial",
+        "note"
+      ],
+      "expect_details_values": {
+        "channel": "md:stock1:default",
+        "op": "get_bars",
+        "symbol": "000004.SZ",
+        "period": "D1",
+        "begin_date": null,
+        "end_date": null,
+        "limit": null,
+        "reason": "loading",
+        "loading": true,
+        "partial": true
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.3 零根②：真在途 loading/timeout，加 loading=true/partial=true/note"
+    },
+    {
+      "id": "get-bars-upstream-error",
+      "setup": "iso-history-upstream-error",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-upstream",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "000005.SZ",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": false,
+      "expect_code": "unreachable",
+      "expect_msg_contains": "历史回源失败",
+      "expect_details_keys_exact": [
+        "symbol",
+        "period",
+        "begin_date",
+        "end_date",
+        "limit",
+        "channel",
+        "op",
+        "reason",
+        "upstream_code",
+        "upstream_error",
+        "note"
+      ],
+      "expect_details_values": {
+        "channel": "md:stock1:default",
+        "op": "get_bars",
+        "symbol": "000005.SZ",
+        "period": "D1",
+        "begin_date": null,
+        "end_date": null,
+        "limit": null,
+        "reason": "upstream_error",
+        "upstream_code": "unreachable",
+        "upstream_error": "连接断开，对端重置",
+        "note": "回源失败：缺口如实保留"
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.3 零根①：源失败 reason=upstream_error，沿用源 code 并带 upstream_code/upstream_error/note"
+    },
+    {
+      "id": "get-bars-partial-meta",
+      "setup": "iso-history-partial",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-partial",
+        "cmd": "get_bars",
+        "params": {
+          "symbol": "000003.SZ",
+          "period": "D1",
+          "channel": "md:stock-local1:default"
+        }
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "symbol",
+        "period",
+        "actual_begin_ts",
+        "actual_end_ts",
+        "ts_convention",
+        "bars",
+        "meta"
+      ],
+      "expect_data_keys_exact": [
+        "symbol",
+        "period",
+        "actual_begin_ts",
+        "actual_end_ts",
+        "ts_convention",
+        "bars",
+        "meta"
+      ],
+      "expect_pointer_keys_exact": {
+        "/meta": [
+          "source",
+          "actual_begin_ts",
+          "actual_end_ts",
+          "gaps",
+          "remote",
+          "loading",
+          "partial",
+          "remote_error",
+          "note"
+        ]
+      },
+      "expect_data_values": {
+        "meta": {
+          "partial": true,
+          "loading": false,
+          "remote_error": {
+            "code": "timeout"
+          },
+          "note": "回源失败：缺口如实保留"
+        }
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.3：部分命中 meta 带 remote_error 对象与 note，partial=true"
+    },
+    {
+      "id": "instruments-refresh-ok",
+      "setup": "iso-instruments-ok",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-ir-ok",
+        "cmd": "instruments_refresh",
+        "params": {}
+      },
+      "expect_ok": true,
+      "expect_data_keys": [
+        "report",
+        "status",
+        "instruments_pq"
+      ],
+      "expect_data_keys_exact": [
+        "report",
+        "status",
+        "instruments_pq"
+      ],
+      "expect_data_values": {
+        "status": {
+          "source": "account"
+        }
+      },
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.1：instruments_refresh({}) 成功仅 {report,status,instruments_pq}（账户缓存在线命中 0 外联）"
+    },
+    {
+      "id": "instruments-refresh-gate-denied",
+      "setup": "iso-instruments-gate",
+      "frame": {
+        "v": 1,
+        "req_id": "c-r10-ir-gate",
+        "cmd": "instruments_refresh",
+        "params": {}
+      },
+      "expect_ok": false,
+      "expect_code": "rate_limited",
+      "expect_details_keys_exact": [
+        "scope",
+        "policy_version",
+        "limit_type",
+        "op",
+        "kind",
+        "day",
+        "day_limit",
+        "used",
+        "retry_after_ms",
+        "retry_after"
+      ],
+      "expect_details_values": {
+        "scope": "market_data",
+        "policy_version": 1,
+        "limit_type": "daily",
+        "op": "instruments_refresh",
+        "kind": "instruments",
+        "day_limit": 1,
+        "used": 1
+      },
+      "expect_details_absent": [
+        "channel",
+        "reason"
+      ],
+      "expect_http_status": 200,
+      "expect_transport": "rest",
+      "expect_note": "R10 §3.2：instruments_refresh 链首闸拒 rate_limited，无源通用合约链省略 channel"
     }
   ]
 }

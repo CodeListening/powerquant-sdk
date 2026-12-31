@@ -15,6 +15,7 @@ test("根导出清单收敛（低层构造/词表/键生成/BarGenerator 与异�
     "PlaceOrderInconsistentError",
     "ProtocolError",
     "Strategy",
+    "SubscriptionLimitError",
     "SyncInconsistentError",
     "UnknownOutcomeError",
     "UnsupportedFeatureError",

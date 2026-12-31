@@ -110,6 +110,8 @@ sequenceDiagram
 4. 进入事件泵：行情与回报事件经回调投递（回调不会因不一致态暂停；**下单**由守卫拦截）；
 5. `stop()` 优雅收尾：异常 / Ctrl-C 同样保证 `on_stop` + 关闭连接，并失败所有在途请求（不悬挂）。
 
+**登录门与权限闸（R10）**：桌面端默认锁平台登录。WS 握手在锁定态以 HTTP 401 JSON 信封拒绝（details `reason:"need_login"`），已建连接在登录失效/撤权时由服务端单次发送关闭码 `1008 need_login`；SDK 对 401/403/1008 抛 `GateDenied`（保留 `reason`）并停止自动重连；Python 已知握手 401/403 优先于探活失败（探活只补信息），握手状态不可读时探活 401/403 归闸、都非闸门才退避重连（TS 浏览器拿不到握手状态，不宣称识别所有握手失败）；手动订阅被拒保留原已确认集合、重连只重发已确认集合；被拒命令（含 `subscription_limit` 订阅上限）不自动重放。`get_md_permission_policy()` 查询行情权限策略与用量（13 键严格 DTO：`policy` 非 `null`、`pending` 可空、`source` 三值；查询本身不设 `md:api` 门，`scope_denied` 由行情命令触发）。
+
 回调清单、参数与错误层次见 Python [`python/README.md`](../python/README.md)（API 参考 `python/docs/api.md`、生命周期 `python/docs/guide.md`）；TypeScript 同构方法见 [`ts/README.md`](../ts/README.md)。
 
 ## 4. 幂等下单与分歧窗口（图 4）

@@ -10,19 +10,34 @@ info:
     settings_* / instruments_pq_refresh …），同一命令内核、无旁路；WS 连接只保留会话四命令
     hello / subscribe / unsubscribe / ping 与事件推送（asyncapi.yaml）。信封形状
     与错误码词表较 v1 零改动（`v` 恒 1）。
-    计数分母（真源 `authz.rs:27-138` / `http.rs:124-161` / `ws.rs:330`，与规格 §5.1 对齐，
-    四个分母不可混用）：命令分类全集 84 条（Read 41 / Trade 9 / Admin 34，含 WS 四命令）；
-    REST 命令可达 81 条（84 减 WS 专属 hello/subscribe/unsubscribe；含 `ping`，全部经本端点）；
-    WS 会话命令 4 条（含 `ping`）；`/api/v1` GET 路由 18 条（17 Read + `/api/v1/tokens` Admin，
-    含 `/api/v1/discover`），另免鉴权 `/health` 1 条、`/ws` 升级 1 条。后续删线同波更新。
+    计数分母（真源 `authz.rs` 的 COMMAND_TABLE / GET_ROUTE_TABLE / LOGIN_WHITELIST 与
+    `ws.rs` 的 WS_COMMANDS，与规格 §5.1 对齐，四个分母不可混用；R10 契约向量实测冻结）：
+    命令分类全集 86 条（Read 42 / Trade 9 / Admin 35，含 WS 四命令）；
+    REST 命令可达 83 条（86 减 WS 专属 hello/subscribe/unsubscribe；含 `ping`，全部经本端点）；
+    WS 会话命令 4 条（hello / subscribe / unsubscribe / ping）；`/api/v1` GET 路由 16 条
+    （15 Read + `/api/v1/tokens` Admin，含 `/api/v1/discover`），另免鉴权 `/health` 1 条、
+    `/ws` 升级 1 条。后续删线同波更新。
     语义正本：docs/strategy-api/README.md（词典与版本政策）；人类可读稿：
     docs/交易契约.md；通道分工：docs/接口通道分工.md。
 
     鉴权恒开（无旁路开关，`127.0.0.1` 不例外）：全部 `/api/v1/*` 须带
     `Authorization: Bearer <token>`；缺/坏凭证 **401**（信封码
     `unauthorized`），已认证但权限不足 **403**（信封码 `forbidden`）。
-    免鉴权面仅 `/health` 与 SPA 静态资源 fallback。WS 面鉴权走握手子协议
-    （见 `/ws`，`?token=` 已删除）。
+    GET 路由按 `authz.rs` 的 `GET_ROUTE_TABLE` 分档（15 Read + `/api/v1/tokens` Admin），
+    账户域 GET 另按授权域裁剪：越权账户/未授权账户域拒绝同样回 **403**
+    `forbidden`（HTTP 状态与信封同源）。免鉴权面仅 `/health` 与 SPA 静态资源
+    fallback。WS 面鉴权走握手子协议（见 `/ws`，`?token=` 已删除）。
+
+    统一登录门（默认锁）：PowerQuant 账号未登录时，除七条登录白名单
+    （`get_auth_status` / `get_auth_mp_status` / `auth_qr_start` / `auth_qr_poll` /
+    `auth_mp_qr_start` / `auth_mp_qr_poll` / `auth_logout`）外的全部命令（含 WS 会话命令
+    hello/subscribe/unsubscribe/ping）回 `unauthorized`：message `[need_login] 请先登录 PowerQuant`，
+    details `{reason:"need_login"}`（行情命令另带 `scope:"market_data"`），REST HTTP **401**。
+    无游客兜底；服务重启可读密封平台会话并联网复验恢复登录态，短时离线（网络故障/5xx/429）先锁业务、保留密文并周期复验（不等于凭证被拒），仅上游明确拒绝（401/403）才按失效须重新扫码，外票重启须重新授权。缺/坏凭证先于登录门：
+    message「Token 无效或已撤销」且不含 `[need_login]`，HTTP **401**。行情 scope `md:api`
+    未授权或被撤销时回 `forbidden`：message `[scope_denied]` 起头，details
+    `{reason:"scope_denied",scope:"md:api",channel?,op}`，REST HTTP **403**。
+    存量交易能力冻结：登录门仅限制未登录访问，不宣称物理禁用存量交易能力。
 
     本机会话（M3-02）：第一方界面（Tauri IPC）与 CLI（本机数据目录会话文件）
     使用服务启动自动签发、每次轮换的本机会话凭证，用户无需手填 Token；
@@ -56,6 +71,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/status:
     get:
@@ -63,20 +79,45 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/discover:
     get:
       summary: 发现面（SDK discover() 唯一公开入口；与 discover_channels 同数据源；按 token 档位三档可见裁剪）
       description: |
         真源 `crates/server/src/http.rs:539`（薄封装）与 `registry.rs:369-443`（`discover_channels_json`），
-        分类见 `authz.rs:119-138`（本路由属 Read 档）。`data = {count, channels[], accounts[], permissions}`：
-        - `channels[]` 行 = `{id,type,label,display_name,status,connected,requires_login,ops[],ops_count,
-          caps_count,latency_ms,last_data_ts}`；status 为实时连接态（connected/disconnected/connecting/
-          error+原因/need_login），`latency_ms` 取 status_detail 的 `round_ms_last`（无来源为 null，不编造），
-          `last_data_ts` 取 LatestCache 最近一帧 tick 时间（无数据为 null）。
-        - `accounts[]` 行 = `{id,type,label,enabled,ops[],ops_count}`；三档可见：
-          `readonly` 恒空表（不见交易面）、`trade` 仅启用账户、`admin`（含本地会话）全量含停用账户；
+        分类见 `authz.rs:119-138`（本路由属 Read 档）。`data = {count, channels[], accounts[], permissions, trade_types?}`：
+        - `channels[]` 行 = `{id,type,label,display_name,status,connected,requires_login,domains[],assets[],
+          ops[],ops_count,caps_count,latency_ms,last_data_ts}`。`id` 为对外三段 id：四个内置股票/历史/点播
+          default 实例映射为短三段 `md:stock1:default` / `md:stock2:default` / `md:stock3:default` / `md:stock4:default`
+          （分别对应内部 `stock-local1` / `stock-local2` / `market01` / `qmt`），其余为规范 `md:<type>:<label>`；
+          服务端入参仍兼容 `md:<type>:<label>`。`requires_login`：`pq`（另需 `md:api` scope）与
+          `market01`/`qmt`（仅需 PowerQuant 账号登录态、不要求 `md:api` scope）为 true，`ctp`/`stock-local1`/
+          `stock-local2` 为 false。`status` 为连接/登录态（connected/disconnected/connecting/error/need_login）：
+          `pq` 未登录显示 `need_login`；`market01`/`qmt` 未登录显示 `disconnected` 且 `connected=false`（由
+          `requires_login=true` 标识登录前提），已登录后按网关实际状态显示。
+        - `latency_ms` 与 `last_data_ts` 是不同语义、不可混用的可空时间指标（当前均未附测量时间戳/来源标签字段）：
+          `latency_ms` 优先取后台周期任务（约每 20s 一轮）对通道端点做的 **TCP 建连 RTT**（毫秒；六类端点：
+          ctp 行情前置、pq server_url、stock-local1/2 host 或内置主机、market01 历史服务、qmt host 或内置节点；
+          只测网络建连，不代表登录、订阅或查询往返耗时，也不代表行情新鲜度）；仅首轮周期探测尚未写入时
+          回落 `status_detail.round_ms_last`（网关最近一次查询往返耗时，与 TCP RTT 口径不同，只作参考）；
+          探测已执行但超时/失败/无端点（探针槽位已写入空值）时恒 `null`（不回落 `round_ms_last`、不编造数字）。`last_data_ts`
+          取 LatestCache 该实例最近一帧 tick 的行情时间戳 `ts`（毫秒，非本地接收时间、非探测时间；无 tick
+          缓存为 null）。纯历史源 `market01`（`tick_mode="none"`）不推送 tick，`last_data_ts=null` 属正常形态，
+          不能据此判通道故障；历史查询成败看 `get_bars` 应答。
+        - `accounts[]` 行 = `{id,type,label,enabled,ops[],ops_count,account_id,status,trading_rules?}`；三档可见：
+          `readonly` 恒空表（不见交易面）、`trade` 为启用账户与票面授权账户的交集、
+          `admin`（含本地会话）全量含停用账户；
           `ops` 按当前档位经 authz 分类表过滤（`place_order`/`cancel_order` 属 trade 以上）。
+          `id` 为交易网关引用（如 `td:ctp:<label>`），`account_id` 为不可复用的持久账户身份（账户换绑代次判据，
+          删户重建同名账户会得到不同 `account_id`），`status` 为当前交易网关实例连接状态（未构造/未连接为
+          `disconnected`，非 `stale` 数据新鲜度）。已登记交易类型另含 `trading_rules`：`order_types[]`、
+          `offset_required`、`quantity_unit`（`lot`/`share`）、`simulation`；下单预检与正式提交使用同一份规则。
+        - 仅 `admin`（含本机会话）返回 `trade_types[]`（交易账户配置表单用；`trade`/`readonly` 不含此键），
+          每项 = `{type,name,schema[],trading_rules}`。`schema[]` 来自适配器离线构造的 `GatewayMeta.settings`，
+          只含非 `advanced`、非 `password` 且非凭据/柜台身份专用键（`user_id`/`broker_id`/`app_id`/`trader_front`
+          等走账户顶层专用字段）的常用字段，字段项为 `{key,label,kind,required,default,options,help}`；
+          离线构造不连接柜台、不读账户凭据。未出现在清单中的旧账户类型配置保留可读，不自动改绑。
         - `permissions` = `{permission,local_session,visible_scopes[],accounts_visible}`；
           `visible_scopes`：`readonly→["market_data"]`、`trade→+["accounts","trading"]`、
           `admin→+["admin"]`。SDK 可本地先拦，终判在服务端。
@@ -93,13 +134,14 @@ paths:
       summary: 批量行情快照（channel 必填；逗号分隔 symbols；require-canonical；全缺席 empty + details{channel,op,symbols,missing_symbols,reason}）
       parameters:
         - { name: channel, in: query, required: true, schema: { type: string, examples: ["md:ctp:default"] },
-            description: "通道必填（无默认）；缺/空/歧义 → malformed，通道无 get_snapshot 能力 → unsupported，懒连接失败 → unreachable/timeout" }
+            description: "通道必填（无默认），兼容短三段（md:stock1:default）、旧长三段与内部两段（type:label）；缺/空/不存在 → malformed，通道无 get_snapshots 能力 → unsupported（details.op 为调用面命令名 quote / get_snapshots），懒连接失败 → unreachable/timeout" }
         - { name: symbols, in: query, required: true,
             schema: { type: string, examples: ["au2612.SHFE,ag2612.SHFE"] },
             description: canonical 形态逗号分隔；非法整批拒（malformed） }
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/instruments:
     get:
@@ -110,10 +152,11 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/latest_tick:
     get:
-      summary: 最新 tick（channel 必填；缓存未命中 → empty + details{channel,op,symbol,reason}，fail-closed 非故障；通道无 get_snapshot 能力 → unsupported + details 回显 symbol/supported_ops/doc_ref）
+      summary: 最新 tick（channel 必填，兼容短三段/旧长三段/内部两段；缓存未命中 → empty + details{channel,op,symbol,reason}，fail-closed 非故障；通道无 get_snapshots 能力 → unsupported + details.op=latest_tick、supported_ops/doc_ref）
       parameters:
         - { name: channel, in: query, required: true, schema: { type: string, examples: ["md:ctp:default"] },
             description: "通道必填（无默认）；语义同 /api/v1/quote.channel" }
@@ -121,6 +164,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/accounts:
     get:
@@ -128,6 +172,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/positions:
     get:
@@ -137,6 +182,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/position_details:
     get:
@@ -146,6 +192,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/account_instruments:
     get:
@@ -156,6 +203,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/trades:
     get:
@@ -165,6 +213,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/orders:
     get:
@@ -177,6 +226,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/funds:
     get:
@@ -186,6 +236,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/settings:
     get:
@@ -195,6 +246,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/risk/status:
     get:
@@ -202,6 +254,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Rsp" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/v1/tokens:
     get:
@@ -221,9 +274,19 @@ paths:
         快速失败，不占幂等键/不扣风控预留/无 `order.gateway_reject` 审计）恒 200
         （成败看信封 `ok`）。信封错误码词表见 `schema/envelope.rsp.json` 与
         `docs/strategy-api/README.md`。每张订单必经引擎风控，与来源无关。
-        过门顺序：鉴权（401 unauthorized）→ 权限档（403 forbidden）→ QPS 令牌桶 →
-        日配额（超限 `inconsistent` 之外的 `rate_limited`，200 信封，details 带
-        `limit_type`(qps/daily)/`op`/`class`/`retry_after`/`retry_after_ms`）→ handler。
+        过门顺序（真源 `authz.rs` 与 `ws.rs` dispatch_authorized）：先按分类表验身份与档位
+        ——鉴权（401 unauthorized）→ 权限档（403 forbidden；七登录白名单只豁免登录门、
+        不豁免原权限档）→ 平台登录门（锁定态非七白名单回 401 `[need_login]`，在通用限流前）→
+        通用 QPS/日配额（LocalSession 豁免）→ WS 连接面白名单（非 hello/subscribe/unsubscribe/ping
+        回 `ws_command_removed`）→ `md:api` scope（`[scope_denied]` 403）→ 行情权限
+        （`rate_limited`，200 信封，details 精确键：日配额先于滑窗判定，
+        `limit_type:daily` 为 `{scope,policy_version,limit_type,day,day_limit,used,op,kind,channel?,
+        retry_after_ms,retry_after}`；`limit_type:qps` 以 `limit` 替 `day,day_limit,used`；
+        `limit_type:quota_ledger` 以 `reason:"quota_ledger_unavailable"` 替 `used`，**必带**
+        `scope:"market_data"`；并发刷新忙仅强制 pq 刷新 `instruments_pq_refresh` 回
+        `{reason:"refresh_inflight",op}`，无 scope/limit_type/retry）→ 订阅品种上限（`subscription_limit`，
+        200 信封，details `{scope,policy_version,limit_type:"subscription",limit,used_symbols,
+        requested_new_symbols,channel?,op?}`，无 `retry_after*`，须退订释放名额）→ handler。
 
         双侧一致性协议（sync ticket，保护下单；正本 `docs/统一SDK-Gateway-Model规格.md` §7）：
         - `sync_init{session, transport?:"rest"|"ws"}`（Read）：建立/重置会话同步态，回
@@ -240,12 +303,17 @@ paths:
           WS 断线/水位缺口 → `inconsistent`（details 带 `account`/`op`/`reason`/
           `client_order_id`/`query_cmd:"get_order_by_client_id"`，不占幂等键、不扣风控预留、
           不发柜台）。`cancel_order{account, order_id}` 撤单豁免本门（无票可撤销，但 account/order_id 必填且校验订单归属）。
-          资产分支（schema/place_order.params.json）：`offset` 期货类账户（ctp/paper 等）
-          必填，缺失 → `malformed`（details 带 `expected_fields:["offset"]`）；股票类账户
-          （t2sdk）可省略，网关翻译层按 `direction` 派生（buy→open、sell→close）并过滤显式值
-          （不报错、不透传）。`order_type` 账户通道不支持 → `unsupported`（details 带
-          `order_type`/`supported_order_types`，t2sdk 仅 gfd）。`client_order_id` 可选
-          （省略 = 不启用幂等，建议携带）。
+          资产分支与交易规则（schema/place_order.params.json；规则真源 = server `td_registry` 适配器声明，
+          与 `discover` 的 `accounts[].trading_rules` / `trade_types[].trading_rules` 同源，不再按名称判类）：
+          `offset_required=true` 的通道（如 ctp/paper）`offset` 必填，缺失 → `malformed`（details 带
+          `expected_fields:["offset"]`）；`offset_required=false` 的通道（如 t2sdk 股票）可省略，服务端按
+          `direction` 派生（buy→open、sell→close）并过滤显式 offset（不报错、不透传柜台）。`order_type`
+          不在该账户 `order_rules.order_types` 内 → 前置 `unsupported`（details 带 `order_type`/
+          `supported_order_types`，t2sdk 仅 `["gfd"]`）；预检之外正式提交仍重验并过 `Engine::submit_order`
+          风控。`quantity_unit` 仅声明账户类型级数量单位（手/股），具体标的的最小下单量/步长与价格带由合约表和
+          柜台终校验决定。下单从读取账户规则到提交完成持有该账户读租约，与账户更新/删除/启停互斥；租约冲突时
+          返回 `malformed`（details `{account,op,reason}`，尚未发出委托、非成败未知分歧窗口，稍后重试即可）。
+          `client_order_id` 可选（省略 = 不启用幂等，建议携带）。
         - 行情订阅/退订/快照与历史 `md_subscribe` / `md_unsubscribe` / `get_snapshots` /
           `get_detail` / `get_bars` 及 REST `/api/v1/quote` / `/api/v1/latest_tick` `channel`
           恒必填（无默认路由；缺/空 `malformed`、歧义点名候选、无能力 `unsupported`）。
@@ -282,12 +350,23 @@ paths:
           `GET /api/v1/funds?account=` 返回该账户 `AccountView` 行（无该账户时 `ok=true` + `accounts:[]` + `note`）。
         - 行情通道：`md_connect` `md_disconnect` `get_md_status` `md_speedtest`
           `get_md_channels` `md_channel_add` `md_channel_remove` `md_channel_update`
-          `get_md_channel_types` `get_md_brokers` `discover_channels`
-          （`discover_channels` 行 additive `latency_ms`/`last_data_ts`，可为 null；
-          应答 additive `accounts[]`（`{id,type,label,enabled,ops[],ops_count}`，服务端
-          按已验身份裁剪：readonly 恒空、trade 仅启用账户、admin 全量）与 `permissions`
-          （`{permission,local_session,visible_scopes[],accounts_visible}`）；同源
-          `GET /api/v1/discover`）
+          （`get_md_channels` 行的 `gateway_id` 与 additive `id` 恒为对外规范短三段
+          （四个内置股票/历史/点播 default 实例为 `md:stock1:default` / `md:stock2:default` /
+          `md:stock3:default` / `md:stock4:default`，其余 `md:<type>:<label>`）；
+          `get_md_status` 的 `gateways[].id` 在服务端响应层投影为同一规范短三段口径（内部查找仍用内部实例 id）；
+          add/update 成功应答含 `registered:true`；配置先持久化再构造并注册网关。若配置已保存但网关构造或
+          注册失败——例如同 meta.id 实例已注册冲突——返回 `unreachable`（HTTP 200 信封，不返回成功），
+          message 以「配置已保存，行情网关注册失败：」开头，`details` 为 `{gateway_id,saved:true,registered:false}`，
+          同时记 `md_channel.registration_failed` 审计；未注册成功前不发布该实例能力对象/历史源/pq 句柄。
+          未注册的存量配置可修正参数后以 `md_channel_update` 重试挂注册，调用方按 `registered` 区分「已保存」
+          与「已注册」，再另行 `md_connect` 区分「已连接」。）
+          `get_md_channel_types`（行 additive `requires_login`/`assets`/`domains`/`tick_mode`/`notice`）
+          `get_md_brokers` `discover_channels`
+          （`discover_channels` 行 additive `domains`/`assets`/`latency_ms`/`last_data_ts`，延迟与最后数据时间语义同
+          `/api/v1/discover`；`id` 同对外短三段口径。应答含 `accounts[]`（行 `{id,type,label,enabled,ops[],ops_count,account_id,status,trading_rules?}`，服务端
+          按已验身份裁剪：readonly 恒空表（不见交易面）、trade 为启用账户与票面授权账户的交集、admin（含本地会话）全量含停用账户）与 `permissions`
+          （`{permission,local_session,visible_scopes[],accounts_visible}`）；仅 `admin`（含本机会话）另含
+          `trade_types[]`（交易适配器设置 schema 与 trading_rules）。同源 `GET /api/v1/discover`）
           `md_subscribe` `md_unsubscribe` `get_snapshots` `get_detail`
           `get_md_subscriptions` `get_md_endpoints` `md_endpoint_select`
           （`md_subscribe` / `md_unsubscribe` / `get_snapshots` / `get_detail` 的 `channel` 恒必填；
@@ -304,17 +383,40 @@ paths:
           `get_trader_status` `paper_reset`
         - 统一登录：`get_auth_status` `auth_qr_start` `auth_qr_poll`
           `get_auth_mp_status` `auth_mp_qr_start` `auth_mp_qr_poll`
-          `get_auth_profile` `auth_logout`
+          `get_auth_profile` `auth_logout`（登录/已登录态恢复自动连接行情通道，跳过停用、
+          自动连接关与 Manual 调度通道，pq 另验 `md:api` 权益；登出/登录失效断开全部行情通道含手动连接）
         - 凭证：`token_create` `get_tokens` `token_update` `token_secret_get` `token_revoke` `token_delete`
-          （权限三档 `readonly`/`trade`/`admin`；命令分类 Read/Trade/Admin 见
-          docs/交易契约.md §5）
+          （权限三档 `readonly`/`trade`/`admin`；`token_create`/`token_update` 的 `params`
+          支持 `accounts?: string[]` 绑定授权交易账户，省略不动、空集清除，禁止默认全开；
+          命令分类 Read/Trade/Admin 见 docs/交易契约.md §5）
         - 风控/审计：`risk_set_kill` `get_risk_status` `get_audit_tail`
+        - 运维/互动：`diagnostics_export`（Admin）、`get_announcements`（Read）、
+          `feedback_submit`（Trade）
         - 幂等对账（admin）：`get_idem_unknown` `idem_reconcile`
           （`get_idem_unknown` 列出当前全部 `state="unknown"` 幂等条目 `{entries,count}`；
           `idem_reconcile` params `{account,client_order_id,action:"accept"|"forget"}`，
           仅 unknown 可裁决，forget 遇订单簿 canonical 行拒；成功/拒绝均落
           `order.idem_reconcile` 审计）
-        - 合约表：`instruments_pq_refresh`（admin；强制走 pq 会话面分页取表，绕来源链，落盘 `instruments_pq_<交易日>.json` 并更新 `instruments_pq` 统计）
+        - 合约表：`instruments_refresh`（admin；params 须为严格空对象 `{}`，非对象/未知键拒
+          `malformed`，拒客户端指定来源；走来源链，缓存命中 0 扣 0 取页，成功 `{report,status,instruments_pq}`；
+          链首日限闸 details 带 `op:"instruments_refresh"`、`kind:"instruments"`、无 `channel`）；
+          `instruments_pq_refresh`（admin；params 须为严格空对象 `{}`；强制走 pq 会话面分页取表，绕来源链，
+          落盘 `instruments_pq_<交易日>.json` 并更新 `instruments_pq` 统计；并发中 details
+          `{reason:"refresh_inflight",op:"instruments_pq_refresh"}`）
+        - 行情权限：`get_md_permission_policy`（Read；params 须为严格空对象 `{}`，非对象/未知键拒
+          `malformed`；有效策略应答 13 键 `{policy,policy_version,qps_per_sec,day,day_used,day_limit,
+          subscription_symbol_limit,used_symbols,last_fetch_ms,last_fetch_ok,last_reject_reason,
+          source,pending}`，`policy` 恒为 5 键 `{policy_version,qps_per_sec,daily_limit,
+          subscription_symbol_limit,effective_at_ms}`；无可用策略回 `unreachable`，details
+          `{scope:"market_data",reason:"policy_unavailable",op:"get_md_permission_policy"}`）。
+          `get_md_status` 的 `md_permission` 为 6 键摘要 `{policy_version,qps_per_sec,
+          day_limit,day_used,subscription_symbol_limit,used_symbols}`（无策略时四个限额键为 0
+          哨兵，`day_used` 仍取账号账本真实用量，`used_symbols` 取生效用量：策略不可用且保留
+          订阅意愿时为 0，非一律六零）；`used_symbols` 在
+          `get_md_permission_policy`、`get_md_status` 与 `GET /api/v1/status` 三面同口径：
+          按原授权域（原签发 owner）投影可见且未暂停的生效订阅品种去重数（特权身份看全量并集；
+          策略不可用且保留意愿时为 0），
+          `day_used` 为账号级账本；`GET /api/v1/status` 只读调用投影，不写订阅/配额状态
         - 股票行情查询（S4，全部 Read，`channel` 恒必填无缺省）：
           `get_security_list` `{channel, market?:"SH"|"SZ"|"BJ", kind?:"stock"|"index"|"fund", q?, limit?, offset?}`
           （读本地码表缓存零网络，应答 `{channel,gateway,data_date,total,offset,limit,securities:[...]}`；
@@ -325,18 +427,23 @@ paths:
           带 section 返回 `{section,text[,note]}`，正文命中用词词表置空并附 note）；
           `get_finance` `{symbol, channel}` → `{channel,gateway,symbol,finance}`；
           `get_xdxr` `{symbol, channel}` → `{channel,gateway,symbol,count,records[,note]}`（合法零行带 `note`）；
-          `get_bars` `{symbol, period, channel, limit?, begin_date?, end_date?}`（`channel` 必填三段 gateway id `md:<type>:<label>`，显式选实例、缺能力直接报错不回退；旧 `source` 参数已退役，
-          显式 `source` 含 `auto` 拒 `malformed`；`meta` 含 `source/actual_begin_ts/actual_end_ts/gaps/remote[/note]`；零历史行回 `empty` + `details{channel,op,symbol,period,begin_date,end_date,reason}`；
-          最新 final bar 取同实例查询尾行（`limit=1`）；仅原生历史/原生推送，无 tick→bar 合成）；
-          `get_channel_caps` `{channel?}` → `{channels:[{id,channel,type,assets,domains,commands,tick_mode,connected,notice,latency_ms,last_data_ts}]}`（`id` 为三段 gateway id `md:<type>:<label>`；请求参数只认 `channel`，旧 `gateway` 键 fail-closed malformed；`latency_ms`/`last_data_ts` additive 可空：前者取 status_detail 确有来源的最近查询耗时，后者取 LatestCache 该通道最近 tick ts）
-          （缺省列全部 market_data 网关；能力词表 `domains`: `market_data`/`history`/`universe`/
-          `company_info`/`finance`，`commands`: `market_data→md_subscribe`/`history→get_bars`/
-          `universe→get_security_list`/`company_info→get_f10`/`finance→get_finance,get_xdxr`；
+          `get_bars` `{symbol, period, channel, limit?, begin_date?, end_date?}`（`channel` 必填 gateway id，入参兼容规范短三段（如 `md:stock1:default`）、旧长三段（`md:stock-local1:default`）与内部两段（`stock-local1:default`），显式选实例、缺能力直接报错不回退；旧 `source` 参数已退役，
+          显式 `source` 含 `auto` 拒 `malformed`；有根成功应答 `{symbol,period,actual_begin_ts,actual_end_ts,ts_convention,bars,meta}`，`meta` 精确键集 `source/actual_begin_ts/actual_end_ts/gaps/remote/loading/partial`（`meta.remote` 非空时为规范短三段，如 `md:stock1:default`；`meta.source` 以实际命中为准，回源命中为 `"server"`）；部分回源失败时 `meta` 另带 `remote_error{code,message}` 与 `note:"回源失败：缺口如实保留"`；零根三态（非 `ok`）：在途 `timeout`（`details` 带 `reason:"loading"`、`loading:true`、`partial:true`、`note`）、已证空 `empty`（`reason:"no_data"`）、源失败 `unreachable`（`reason:"upstream_error"`、`upstream_code`、`upstream_error`、`note`）；`details` 必含短三段 `channel`/`op`/`symbol`/`period`/`begin_date`/`end_date`/`limit`；历史口只取 final、`limit` 取最近 N 根、不附 forming（桌面默认 `include_forming=false`；无 `limit` 本地叠 forming 属独立展示路径）；最新 final bar 取同实例查询尾行（`limit=1`）；仅原生历史/原生推送，无 tick→bar 合成）；
+          `get_channel_caps` `{channel?}` → `{channels:[{id,channel,type,assets,domains,commands,ops,unsupported_ops,tick_mode,connected,notice,latency_ms,last_data_ts,requires_login,status}]}`（`id` 为对外规范短三段 gateway id——四个内置股票/历史/点播 default 实例为短三段 `md:stock1..4:default`，其余 `md:<type>:<label>`；请求参数只认 `channel` 键，兼容短三段/旧长三段/内部两段，旧 `gateway` 键 fail-closed malformed；`latency_ms`/`last_data_ts` 的 TCP RTT/查询回落与行情 ts 语义同 `/api/v1/discover`，均可 null；`market01` 纯历史无 tick 时 `last_data_ts=null` 不表示故障）
+          （缺省列全部 market_data 网关；能力域词表 `domains`: `market_data`/`history`/`universe`/
+          `company_info`/`finance`；`ops[].name` 与 `unsupported_ops` / 错误 `details.supported_ops` 为能力操作词表
+          （快照统一复数 `get_snapshots`，行情订阅保留 `subscribe_tick` 供 UI 过滤，`universe` 为 `get_instruments`）；
+          `commands` 由 `ops` 经单一映射派生真实命令名：`subscribe_tick→md_subscribe`、`get_instruments→get_security_list`，
+          其余同名（含 `get_snapshots` 及 qmt `get_detail`）；
           `assets` 类型级静态声明：`ctp=["futures"]`、`pq=["futures","index"]`（index 仅三只 CFFEX 标的指数）、
           `stock-local1=["stocks","index","fund"]`；`tick_mode`: ctp/pq=`push`、stock-local1=`poll`；
           `notice` 无合规声明为 `null`；未登记类型 assets/domains 空、tick_mode/notice null；
-          通道未挂对应能力回 `unsupported`，message 以 `[unsupported]` 起头；未知通道/网关回 `malformed`）
-          `channel` 值唯一口径为三段 gateway id `md:<type>:<label>`（裸 label / 两段 / 旧别名一律 malformed「通道不存在」，无歧义猜测兜底）
+          通道未挂对应能力回 `unsupported`（message 为纯人类可读文案，不手写 `[unsupported]`/`[unavailable]` 前缀，
+          SDK `CommandError` 的 `str(e)` 统一只带一个 `[{code}] ` 词头；`[need_login]`/`[scope_denied]` 闸门 token 保留），
+          `details.channel` 为规范短三段，`details.op` 为被拒绝的真实命令名（如 `get_security_list`/`get_bars`/`get_detail`/
+          `md_subscribe`/`get_snapshots`），`details.doc_ref` 指向 `resources/channel_ops_doc.json` 词表内词条锚点；
+          未知通道回 `malformed`「通道不存在」，裸 label 与无冒号旧别名（`official`/`ctp-default` 等）同样 `malformed`。
+          注：`md_channel_update`/`md_channel_remove` 的 `label` 参数值域仍为三段 `md:...`）
           bar extra additive 键：`hq_bucket`（`"server"`，服务器侧分桶口径）/ `hq_up` / `hq_down`（指数日线涨跌家数，股票与分钟周期不带键）
           股票行情 topic 示例：`stock.tick:600519.SH`、`idx.bar:000300.SH:D1`、`fund.tick:510300.SH`
         - 设置/插件/通知：`get_settings` `settings_set` `get_plugins` `plugin_start`

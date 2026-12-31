@@ -172,6 +172,9 @@ def test_error_code_vocab_is_additive_mirror() -> None:
     )
     for token in base:
         assert token in ERROR_CODES
+    # R10：subscription_limit（容量上限，非时间限流）追加进词表，长度 17
+    assert len(ERROR_CODES) == 17
+    assert ERROR_CODES.count("subscription_limit") == 1
     assert set(TOPIC_ASSETS) == {"fut", "stock", "idx", "fund", "opt", "cont", "combo"}
     assert set(TOPIC_KINDS) == {"tick", "bar", "order", "trade", "position", "account"}
 

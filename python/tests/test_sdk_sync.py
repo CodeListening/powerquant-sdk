@@ -326,3 +326,62 @@ def test_error_hierarchy_and_root_exports_python_ts_sync() -> None:
     assert {"Req", "Rsp", "Event", "PlaceReceipt", "ClientConfig", "PQClient", "Strategy"} <= set(
         powerquant.__all__
     )
+
+def test_r10_permission_policy_and_login_gate_python_ts_sync() -> None:
+    """R10 双包同步：get_md_permission_policy、subscription_limit、GateDenied.reason、1008 停重连。"""
+    import powerquant
+    from powerquant.errors import SubscriptionLimitError
+    root = Path(__file__).resolve().parents[2]
+    py_client = (root / "python" / "src" / "powerquant" / "client.py").read_text(encoding="utf-8")
+    py_errors = (root / "python" / "src" / "powerquant" / "errors.py").read_text(encoding="utf-8")
+    py_proto = (root / "python" / "src" / "powerquant" / "protocol.py").read_text(encoding="utf-8")
+    py_models = (root / "python" / "src" / "powerquant" / "models.py").read_text(encoding="utf-8")
+    ts_client = (root / "ts" / "src" / "client.ts").read_text(encoding="utf-8")
+    ts_errors = (root / "ts" / "src" / "errors.ts").read_text(encoding="utf-8")
+    ts_proto = (root / "ts" / "src" / "protocol.ts").read_text(encoding="utf-8")
+    ts_models = (root / "ts" / "src" / "models.ts").read_text(encoding="utf-8")
+    ts_index = (root / "ts" / "src" / "index.ts").read_text(encoding="utf-8")
+
+    # 方法名与参数面：Python 空参 ↔ TS 空参
+    assert list(inspect.signature(PQClient.get_md_permission_policy).parameters) == ["self"]
+    assert re.search(r"async getMdPermissionPolicy\(\): Promise<MdPermissionPolicyView>", ts_client)
+    assert '"get_md_permission_policy"' in py_client and '"get_md_permission_policy"' in ts_client
+    assert callable(getattr(powerquant, "SubscriptionLimitError", None))
+    assert issubclass(SubscriptionLimitError, CommandError)
+
+    # 新增错误码与错误映射双端一致
+    assert "subscription_limit" in ERROR_CODES_PY()
+    assert '"subscription_limit"' in ts_proto
+    assert "class SubscriptionLimitError(CommandError)" in py_errors
+    assert "export class SubscriptionLimitError extends CommandError" in ts_errors
+    assert 'code == "subscription_limit"' in py_client
+    assert 'code === "subscription_limit"' in ts_client
+    assert "SubscriptionLimitError" in ts_index
+
+    # GateDenied.reason / GateDeniedError.reason 双端保留 details.reason
+    assert "self.reason" in py_errors and "readonly reason: string | null" in ts_errors
+    assert "self.reason: str | None" in py_errors and 'details.get("reason")' in py_errors
+    assert "this.reason = details && typeof details.reason" in ts_errors
+
+    # WS 1008 停自动重连 + 握手 REST 探活 + 被拒 subscribe 不自动重放
+    assert "code == 1008" in py_client and "code === 1008" in ts_client
+    assert "/api/v1/status" in py_client and "/api/v1/status" in ts_client
+    assert "def _rest_probe_gate" in py_client and "private async _probeGate" in ts_client
+    assert "subscription_limit" in py_client and "subscription_limit" in ts_client
+
+    # 13 键校验双端一致（缺键/错型抛 ProtocolError）
+    for key in (
+        "policy", "pending", "policy_version", "qps_per_sec", "day",
+        "day_used", "day_limit", "subscription_symbol_limit", "used_symbols",
+        "last_fetch_ms", "last_fetch_ok", "last_reject_reason",
+    ):
+        assert f'"{key}"' in py_models and key not in ("",)
+    assert "validate_md_permission_policy" in py_models
+    assert "parseMdPermissionPolicyView" in ts_models and "parseMdPermissionPolicyView" in ts_client
+    assert "MD_PERMISSION_POLICY_KEYS" in ts_models and "MD_PERMISSION_SUMMARY_KEYS" in ts_models
+
+
+def ERROR_CODES_PY() -> tuple[str, ...]:
+    from powerquant.protocol import ERROR_CODES
+    return ERROR_CODES
+

@@ -27,6 +27,8 @@ PowerQuant 桌面端的官方 Python 策略库：把**连接、鉴权、订阅�
 > **W-7 BREAKING**：删公开 `request`/`rest_get`/`rest_cmd`、token 六方法与 `get_strategies`；低层 `sync_init`/`sync_confirm` 内部化；`start` 改名 `connect`；账户域读/撤/按号查显式必填 `account`（`cancel_order(account, order_id)`）；`discover()` 固定 `GET /api/v1/discover` 严格校验（缺必填抛 `ProtocolError`）；`get_security_list` 改名 `get_instruments`。
 >
 > **公开面为平铺方法**（`connect()` / `discover()` / `get_bars()` / `ensure_md_subscribed()` / `place_order()` / `cancel_order(account, order_id)` 等）；桌面规格 §9 示例中的 `pq.market` / `pq.trading` 嵌套门面**非当前承诺**（未实现）。
+>
+> **R10（additive，0.5.0 开发段）**：新增 `get_md_permission_policy()`（严格空 params，13 键 DTO `MdPermissionPolicyView`/`MdPermissionPolicy`/`MdPermissionSummary`：`policy` 非 `null`、`pending` 可空或同形、`source` 仅 `server`/`cache`/`default`、容忍 `qps_burst` 与未知扩展，6 键摘要单独验；缺键/错型抛 `ProtocolError`；`policy_unavailable` 经 `CommandError.details` 透传，不映射 `UnsupportedFeature`；查询本身不设 `md:api` 门，`scope_denied` 由行情命令触发）。新增 `SubscriptionLimitError`（`code="subscription_limit"`，容量上限非时间限流，属性 `limit_type`/`limit`/`used_symbols`/`requested_new_symbols`/`policy_version`，不自动重放）。`GateDenied` 新增 `reason`；REST 401/403 与 WS `1008 need_login` 均归类 `GateDenied` 并停止自动重连（WS 握手 401/403 已知拒绝优先，REST `GET /api/v1/status` 探活只补信息、失败/超时不遮蔽；握手状态不可读时探活 401/403 归闸；被拒命令不自动重放；403 `scope_denied` 不循环扫码）。手动 `subscribe()` 被拒保留原已确认 `topics`/`filter`/`channel`，重连只重发已确认集合；`connect()` 空 `topics` 只建 WS 不发空 `subscribe`。`get_bars` 只返回 final（桌面默认 `include_forming=false`，SDK 不暴露该参数）。旧客户端遇新错误码仍以 `CommandError` 失败并忽略新增键；旧桌面端缺策略命令回 `malformed`「未知命令」原样透传，信封 `v` 非 1 拒绝且不重发。
 
 ## 安装
 
@@ -115,9 +117,9 @@ if __name__ == "__main__":
 | 分歧窗口 | 应答 `timeout/unreachable` 或本地请求超时/传输异常 → 自动按键查询对账（真实账户）；确认受理返回 `reconciled=True`；仍未知抛 `UnknownOutcome`——**绝不自动补发第二笔** |
 | 风控语义 | 拒单抛 `PlaceOrderError(code="risk_rejected")`，message 保留 `[gate] reason` 形态；确定拒绝不自动重试 |
 | 订单单一入口 | `place_order` 唯一入口（无 `futures_order`/`stock_order` 糖衣，无公开 `sync_ticket` 入参，无默认 `offset="open"` 本地补齐）：`offset` 显式必填，`None` 表示 wire 不发键（股票由服务端按 direction 派生并过滤显式值）；`volume` 期货=手、股票=股；票据由 SDK 内部自动签票/续票（wire 只发 `ticket_id` 字符串，W-8 起拒对象票）；`receipt.context` 供 `retry_place_order` 同键同参重试（仅接受 `RetryContext`，拒绝仅键/覆盖参数）；Strategy 只调用 `self.client`，不转发下单/重试；客户端不提供 `close_position`/`flatten_all` |
-| 错误层次 | `CommandError` 基类（通用命令失败，统一 payload 字段 code/details/suggestion）；`PlaceOrderError` 订单专用；`GateDenied` REST 401/403（`CommandError` 子类）；`ChannelRequiredError` 本地参数异常（`PQError` 子类，非 `CommandError`） |
+| 错误层次 | `CommandError` 基类（通用命令失败，统一 payload 字段 code/details/suggestion）；`PlaceOrderError` 订单专用；`GateDenied` 身份/权限闸（REST 401/403、WS 握手拒绝、WS `1008`；`reason` 取 `details.reason`，如 `need_login`/`scope_denied`；`CommandError` 子类）；`SubscriptionLimitError` 订阅上限（`code="subscription_limit"`，`CommandError` 子类）；`ChannelRequiredError` 本地参数异常（`PQError` 子类，非 `CommandError`） |
 | 心跳 | 服务端心跳帧自动忽略并刷新静默计时；入站帧静默超过 `ping_timeout` 判死重连（`0` 关闭，缺省 30s） |
-| 行情路由 / 历史源 | 策略类属性 `channel`（三段 gateway id，如 `md:ctp:default`；`topics` 含行情 topic 时必填，缺失/空白本地拒 `ChannelRequiredError`）；历史/快照改走显式实例：`client.get_bars(symbol, period="D1", channel="md:pq:default", limit=..., begin_date=..., end_date=...)` 与 `client.get_snapshots(symbols, channel=...)`（旧 `kline()`/`quote()` 与 `source` 参数已删；零历史行服务端回 `empty` → `CommandError(code="empty")`；最新 final bar 取同实例 `limit=1` 尾行）；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
+| 行情路由 / 历史源 | 策略类属性 `channel`（三段 gateway id，如 `md:ctp:default`；`topics` 含行情 topic 时必填，缺失/空白本地拒 `ChannelRequiredError`）；历史/快照改走显式实例：`client.get_bars(symbol, period="D1", channel="md:pq:default", limit=..., begin_date=..., end_date=...)` 与 `client.get_snapshots(symbols, channel=...)`（旧 `kline()`/`quote()` 与 `source` 参数已删；只返回 final bar——不暴露 `include_forming`；零历史行服务端回 `empty` → `CommandError(code="empty")`；最新 final bar 取同实例 `limit=1` 尾行；`meta.loading`/`partial`/`remote_error`/`note` 原样透传）；bar 的 `extra.src`（`local`/`seed`/`server`）原样透传 |
 | Token 管理（桌面管理面） | 在桌面「API 服务」页创建/轮换/撤销 token（W-7 起 SDK 不封装 token 六方法与 `get_strategies`；公开通用 `request`/`rest_get`/`rest_cmd` 同步删除） |
 
 ## 交易自动登录后的常态
@@ -149,6 +151,14 @@ PowerQuant 桌面端完成交易自动登录后，策略进程这样完成自动
 订阅周期由框架本地合成；启动拉取时序、桶对齐/合成公式、forming 与 final 两态、
 完整性标记、D1 交易日规则）
 见 `docs/02-Bar合成与订阅规则.md`。
+
+> 查询/订阅易用性提醒：零数据抛 `CommandError(code="empty")`（非空列表返回），不支持抛 `UnsupportedFeature`（`CommandError` 子类）——只捕获 `UnsupportedFeature` 会漏掉 `empty`，请按 `CommandError` + `e.code` 分支。`get_bars` 的 `begin_date`/`end_date` 只收非负 epoch 毫秒整数（如 `1796083200000` = 2026-12-01 00:00:00 UTC，传字符串抛 `ValueError`）。`subscribe` 须先 `connect`（未连接抛 `ConnectionError`）；纯查询或动态订阅可先 `await connect()` / `connect([])` 只建 WS 会话。正常 `close()` 不再刷 `连接中断` 重连警告。
+>
+> 服务端契约同步（MD-S1）：`get_md_channels` 行 `gateway_id`/`id`、`get_md_status` `gateways[].id`、`get_channel_caps`/`discover_channels` 行 `id`、`get_bars` `meta.remote` 与资料/详情命令 `channel`/`gateway`/`details.channel` 均输出规范短三段 `md:stock1..4:default`（其余 `md:<type>:<label>`）；业务 `channel` 入参仍兼容短三段、旧长三段与内部两段。能力词表统一复数 `get_snapshots`（无 `get_snapshot`），`commands` 由 `ops` 单一映射派生，`details.op` 为真实命令名、`details.doc_ref` 锚点为文档真实词条键；服务端错误 message 为纯文案，SDK `str(CommandError)` 恰含一个 `[{code}]` 词头（`[need_login]`/`[scope_denied]` 闸门 token 不变）。SDK 对上述字段忠实直透，不做本地相等比较。
+
+## 多源行情与只读监控
+
+`watch_market(topics, on_event, channel="md:<type>:<label>")` 每次返回独立 `MarketWatch`（独立 WS 会话与序号，互不影响，逐路重连，不可补发缺口累加 `gap_count` 并告警；原 `subscribe` 仍为整体替换语义）。只读监控用 `get_accounts`/`get_positions`/`get_orders` 与 `get_trader_status()`/`get_risk_status()` 取快照、再用带 `filter={"account": [...]}` 的 `connect`/`subscribe` 接收带序号增量；交易规则经 `discover()` 账户行的 `trading_rules`（`TradingRules`）查询。详见 `docs/api.md`「多源行情与只读监控」。
 
 ## 测试
 

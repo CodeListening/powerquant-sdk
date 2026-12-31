@@ -23,17 +23,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import time
 import uuid
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import httpx
 import websockets
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from .errors import (
     _CHANNEL_REQUIRED_MSG,
@@ -44,6 +46,7 @@ from .errors import (
     PlaceOrderError,
     PlaceOrderInconsistentError,
     ProtocolError,
+    SubscriptionLimitError,
     SyncInconsistentError,
     UnknownOutcome,
     UnsupportedFeature,
@@ -53,6 +56,7 @@ from .idempotency import ClientOrderIdGenerator
 from .models import (
     AccountInstrument,
     AccountView,
+    MdPermissionPolicyView,
     Order,
     PositionDetail,
     PositionRow,
@@ -63,6 +67,7 @@ from .models import (
     one_row_of,
     rows_of,
     validate_discover,
+    validate_md_permission_policy,
 )
 from .protocol import (
     Event,
@@ -70,6 +75,8 @@ from .protocol import (
     Rsp,
     build_hello_params,
     build_subscribe_params,
+    channel_source_key,
+    control_envelope,
     parse_frame,
     validate_filter,
     validate_pattern,
@@ -77,6 +84,9 @@ from .protocol import (
 )
 
 log = logging.getLogger("powerquant")
+_ACK_OWNER: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "powerquant_ack_owner", default=None,
+)
 
 #: Rust `char::is_whitespace`（White_Space）字符集（服务端 trim 口径）。
 _RUST_WHITESPACE = frozenset(
@@ -232,12 +242,55 @@ class ClientConfig:
     ping_timeout: float = 30.0  # 入站帧静默上限（0 = 关闭静默判死）
 
 
+def _ws_handshake_status(exc: BaseException) -> int | None:
+    """握手拒绝的 HTTP 状态：兼容 websockets 新版 InvalidStatus(.response) 与旧版 InvalidStatusCode(.status_code)。"""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
 def _rest_base_of(ws_url: str, rest_base: str | None) -> str:
     if rest_base:
         return rest_base.rstrip("/")
     p = urlparse(ws_url)
     scheme = "https" if p.scheme == "wss" else "http"
     return f"{scheme}://{p.netloc}"
+
+
+class MarketWatch:
+    """独立 WS 行情会话。关闭不影响同一客户端的其他订阅。"""
+
+    def __init__(self, owner: PQClient, channel: str) -> None:
+        self._owner = owner
+        self._client = PQClient(replace(owner.cfg, session=f"md-{uuid.uuid4().hex}"))
+        self._client._market_watch = self
+        self._channel = channel
+        self._gap_count = 0
+
+    @property
+    def channel(self) -> str:
+        return self._channel
+
+    @property
+    def last_seq(self) -> int:
+        return self._client.last_seq
+
+    @property
+    def gap_count(self) -> int:
+        return self._gap_count
+
+    @property
+    def connected(self) -> bool:
+        return self._client.connected and not self.closed
+
+    @property
+    def closed(self) -> bool:
+        return self._client._closed
+
+    async def close(self) -> None:
+        self._owner._watches.discard(self)
+        await self._client.close()
 
 
 class PQClient:
@@ -277,6 +330,12 @@ class PQClient:
         self._resync_handlers: list[ResyncCallback] = []
         self._state_handlers: list[StateCallback] = []
         self._pending: dict[str, asyncio.Future[Rsp]] = {}
+        self._pending_acks: dict[str, Callable[[Rsp], Awaitable[None] | None]] = {}
+        #: ack 已消费但校准未完的 req_id（拒重复应答）；校准任务按 req_id 跟踪至唯一赢家。
+        self._consumed_acks: set[str] = set()
+        self._ack_calibrations: dict[str, asyncio.Task[None]] = {}
+        #: 当前 socket 已确认的有效行情源（桌面 source_key 口径；None = 无确认源）。
+        self._confirmed_channel_key: str | None = None
         self._inflight: set[asyncio.Task[Any]] = set()
         self._cid = ClientOrderIdGenerator(self.session)
         #: 本客户端 SDK 签发的上下文快照（按对象身份校验，拒复制/改写副本）。
@@ -287,6 +346,9 @@ class PQClient:
         self._issued_values: dict[int, tuple[Any, ...]] = {}
         self._ws: websockets.WebSocketClientProtocol | None = None
         self._reader: asyncio.Task[None] | None = None
+        self._pump_task: asyncio.Task[None] | None = None
+        self._watches: set[MarketWatch] = set()
+        self._market_watch: MarketWatch | None = None
         self._running = False
         self._closing = False
         self._closed = False
@@ -322,19 +384,22 @@ class PQClient:
 
     async def connect(
         self,
-        topics: list[str],
+        topics: list[str] | None = None,
         filter: dict[str, Any] | None = None,
         *,
         resync_on_start: bool = True,
         channel: str | None = None,
     ) -> None:
-        """连接 WS → hello → subscribe →（REST 快照校准）→ 就绪（与 TS ``connect`` 统一）。
+        """连接 WS → hello →（有 topics 时 subscribe 建流 + REST 校准）→ 就绪。
 
-        启动序（0.2.0）：hello → subscribe 建流 → REST 快照校准 → 成功才置
-        ``consistent=True``；校准失败保持不一致态（on_resync 载荷带 failed/partial）。
+        ``topics=None`` 或空列表时不发空 ``subscribe``（服务端会拒空 topics 为 malformed），
+        仅完成 ``hello`` 并保持 WS 会话可用（纯 REST 查询或稍后 ``subscribe``；断线仍自动重连）。
+        非空启动序：hello → subscribe 建流 → REST 快照校准 → 成功才置 ``consistent=True``。
         ``filter`` 为 pre-seq 会话级订阅过滤（account/asset/kind；切换须重订阅）。
         """
-        self._select_subscription(topics, filter, channel)
+        self.topics, self.filter, self._subscription_channel = self._subscription_of(
+            list(topics or []), filter, channel
+        )
         self._subscribe_error = None
         self._running = True
         self._closing = False
@@ -350,12 +415,16 @@ class PQClient:
         self._set_consistent(False)
         self._closing = True
         self._running = False
+        # 逐路关闭，回调内关闭父客户端时保留当前 task 身份。
+        for watch in list(self._watches):
+            await watch.close()
         ws = self._ws
         if ws is not None:
             with contextlib.suppress(Exception):
                 await ws.close()
         reader = self._reader
-        if reader is not None:
+        # 行情回调内 close 时，reader 正在等当前泵；关闭 socket 后让它自然退出。
+        if reader is not None and asyncio.current_task() is not self._pump_task:
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await reader
@@ -388,20 +457,62 @@ class PQClient:
                 backoff = 0.5  # 成功会话后重置
             except asyncio.CancelledError:
                 raise
+            except GateDenied as exc:
+                if self._closing:
+                    return
+                # 401/403 属凭证/权限/权益闸（含 WS 1008 need_login）：停止自动重连，交调用方处置；
+                # 403 scope_denied 不循环重扫登录二维码。
+                self._subscribe_error = exc
+                self._running = False
+                log.error("身份/权限闸拒绝，停止重连：%s", exc)
+                return
             except CommandError as exc:
-                if exc.cmd == "subscribe" and exc.code == "malformed":
+                if self._closing or not self._running:
+                    return
+                if exc.cmd == "subscribe" and exc.code in (
+                    "malformed",
+                    "subscription_limit",
+                    "forbidden",
+                    "unauthorized",
+                ):
                     self._subscribe_error = exc
                     self._running = False
-                    log.error("订阅配置无效，停止重连：%s", exc)
+                    log.error("订阅被拒（%s），停止重连：%s", exc.code, exc)
                     return
                 log.warning("连接中断：%s（%.1fs 后重连）", exc, backoff)
             except Exception as exc:  # noqa: BLE001 —— 监督循环兜底
+                if self._closing or not self._running:
+                    return
                 log.warning("连接中断：%s（%.1fs 后重连）", exc, backoff)
             self._set_connected(False)
             if not self._running:
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, self.cfg.max_backoff)
+
+    async def _rest_probe_gate(self, ws_status: int | None) -> GateDenied | None:
+        """WS 握手被拒/不可读时用 REST 探活补信息；已知握手 401/403 优先于探活失败。
+
+        探活失败/超时不得掩盖已知握手 401/403（否则会落入网络重试循环）；探活只在同状态时
+        补 message/details/suggestion，未知握手状态时才由探活 401/403 归类闸门。
+        """
+        rsp: httpx.Response | None = None
+        try:
+            rsp = await self._http.get("/api/v1/status")
+        except Exception as exc:  # noqa: BLE001 —— 探活失败不掩盖已知握手拒绝
+            log.warning("WS 握手失败且 REST 探活不可达：%s", exc)
+        # 已知握手状态优先于相反探活（探活只补同状态详情）；不可读握手才由探活定性。
+        if ws_status in (401, 403):
+            code = "unauthorized" if ws_status == 401 else "forbidden"
+            if rsp is not None and rsp.status_code == ws_status:
+                return _gate_denied(rsp, code)
+            return GateDenied(code, f"WS 握手被拒（HTTP {ws_status}）")
+        if rsp is not None:
+            if rsp.status_code == 401:
+                return _gate_denied(rsp, "unauthorized")
+            if rsp.status_code == 403:
+                return _gate_denied(rsp, "forbidden")
+        return None
 
     async def _connect_once(self) -> None:
         # WS 鉴权走握手子协议 Sec-WebSocket-Protocol: pq.v1, pq-token.<base64url(token)>；
@@ -415,24 +526,39 @@ class PQClient:
                 subprotocols=protocols,
             ) as ws:
                 self._ws = ws
+                self._confirmed_channel_key = None
                 self._last_rx = asyncio.get_running_loop().time()
                 # ⓪ 帧泵先行（hello/subscribe 的应答也经泵分发；否则应答滞留 socket）
-                pump = asyncio.create_task(self._pump(ws))
+                pump = self._pump_task = asyncio.create_task(self._pump(ws))
                 try:
                     # ① hello：不声明身份、不带选源偏好（空参数）
                     self.identity = await self._ws_request("hello", build_hello_params())
                     self._set_connected(True)
-                    # ② subscribe：session + last_seq 续传；gap 判定 → 校准
-                    await self._do_subscribe(on_connect=True)
+                    # ② subscribe：session + last_seq 续传；gap 判定 → 校准（空 topics 跳过建流）
+                    if self.topics:
+                        await self._do_subscribe(on_connect=True)
+                    else:
+                        self._set_consistent(True)
                     self._ready = True
                     # ③ 帧泵跑到连接关闭（补发/事件/应答都在泵里推进）
                     await pump
                 finally:
+                    self._pump_task = None
                     pump.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await pump
+        except InvalidHandshake as exc:
+            # 含 InvalidStatus（新）与旧版 InvalidStatusCode（status_code 属性）；未知状态才按断线退避。
+            status = _ws_handshake_status(exc)
+            gate = await self._rest_probe_gate(status)
+            if gate is not None:
+                raise gate from exc
+            raise ConnectionError(
+                f"WS 握手失败（HTTP {status}）" if status is not None else f"WS 握手失败：{exc}"
+            ) from exc
         finally:
             self._ws = None
+            self._confirmed_channel_key = None
             self._fail_pending("WS 连接断开")
             # 连接退出即断连态（事件流已断，柜台状态未知——一致性守卫收紧）
             self._set_connected(False)
@@ -450,6 +576,27 @@ class PQClient:
                     raw = await asyncio.wait_for(it.__anext__(), timeout=remaining)
                 else:
                     raw = await it.__anext__()
+            except ConnectionClosed as exc:
+                rcvd = getattr(exc, "rcvd", None)
+                code = getattr(rcvd, "code", None) if rcvd is not None else None
+                if code == 1008:
+                    reason = getattr(rcvd, "reason", "") or "need_login"
+                    gate = (
+                        GateDenied(
+                            "unauthorized",
+                            "[need_login] 请先登录 PowerQuant",
+                            details={"reason": "need_login"},
+                        )
+                        if reason == "need_login"
+                        else GateDenied(
+                            "unauthorized",
+                            f"WS 已关闭（1008）：{reason}",
+                            details={"reason": reason},
+                        )
+                    )
+                    self._fail_pending_exc(gate)
+                    raise gate from exc
+                return
             except StopAsyncIteration:
                 return
             except asyncio.TimeoutError:
@@ -464,28 +611,85 @@ class PQClient:
             if isinstance(frame, Rsp):
                 if frame.is_heartbeat:
                     continue
-                fut = self._pending.pop(frame.req_id, None)
-                if fut is not None and not fut.done():
+                fut = self._pending.get(frame.req_id)
+                if fut is None or frame.req_id in self._consumed_acks or fut.done():
+                    continue
+                self._consumed_acks.add(frame.req_id)
+                hook = self._pending_acks.get(frame.req_id)
+                if hook is not None and frame.ok:
+                    # 同步前缀（确认意图/gap/replay 计数）就地执行；慢校准移到受跟踪任务不堵读泵。
+                    try:
+                        cont = hook(frame)
+                    except Exception as exc:  # noqa: BLE001 —— 原样交请求方抛出
+                        if not fut.done():
+                            fut.set_exception(exc)
+                        continue
+                    if cont is not None:
+                        task = asyncio.create_task(self._finish_ack(frame.req_id, fut, ws, frame, cont))
+                        self._ack_calibrations[frame.req_id] = task
+                        continue
+                if not fut.done():
                     fut.set_result(frame)
-                    # 让等待方（如 subscribe 应答后的 gap 处置）先跑一步——
-                    # 否则紧随其后的 replay 帧会在 gap 计数建立前被误判为实时帧
-                    await asyncio.sleep(0)
+                continue
+            if frame.topic.startswith("hq.channel:"):
+                # hq.channel:* 一律吞掉：原始 JSON 严格形状 + 本 socket 已确认源匹配才生效。
+                try:
+                    raw_obj = json.loads(raw)
+                except ValueError:
+                    raw_obj = None
+                ctrl = control_envelope(raw_obj)
+                if (
+                    ctrl is not None
+                    and self._confirmed_channel_key is not None
+                    and channel_source_key(ctrl[0]) == self._confirmed_channel_key
+                ):
+                    await self._apply_channel_control(ctrl[1])
                 continue
             await self._on_event(frame)
 
+    async def _apply_channel_control(self, code: str) -> None:
+        if code == "channel_stopped":
+            self.silent = True
+            self._set_consistent(False)
+        elif self._market_watch:
+            self.silent = False
+            if self._replay_remaining == 0:
+                self._set_consistent(True)
+        else:
+            # 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
+            await self._resync_session(reason="channel_resumed")
+            if self.consistent:
+                self.silent = False
+
+    async def _finish_ack(
+        self, req_id: str, fut: asyncio.Future[Rsp], ws: Any, frame: Rsp, cont: Awaitable[None]
+    ) -> None:
+        token = _ACK_OWNER.set(
+            lambda: (
+                self._pending.get(req_id) is fut and self._ws is ws
+                and not fut.done() and not self._closed
+            )
+        )
+        try:
+            try:
+                await cont
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 校准异常原样交请求方
+                if self._pending.get(req_id) is fut and not fut.done():
+                    fut.set_exception(exc)
+                return
+        finally:
+            _ACK_OWNER.reset(token)
+        # 完成前复核同 socket 与 pending 所有权，超时/取消/1008 后迟到不写 future。
+        if self._pending.get(req_id) is fut and self._ws is ws and not fut.done():
+            fut.set_result(frame)
+
     async def _on_event(self, ev: Event) -> None:
-        # 控制面会话可用信号（desktop note_status → hq.channel:<id> push_direct，
-        # seq=0/replay=true）；不占补发计数、不进业务回调。
+        # 控制帧由 _pump 按原始 JSON 严格校验后直接处理；此处兜底只吞不占 seq/回调。
         if ev.topic.startswith("hq.channel:"):
-            code = ev.data.get("code")
-            if code == "channel_stopped":
-                self.silent = True
-                self._set_consistent(False)
-            elif code == "channel_resumed":
-                # 校准完成前保持静默（下单沿用卡 D trading_session_offline 快速失败）
-                await self._resync_session(reason="channel_resumed")
-                if self.consistent:
-                    self.silent = False
+            return
+        if self._market_watch and ev.topic.partition(":")[0].partition(".")[2] not in ("tick", "bar"):
             return
         # seq 单调推进（session 基线；乱序/回退以 max 防回退）
         if ev.seq > self.last_seq:
@@ -520,27 +724,30 @@ class PQClient:
         finally:
             self.in_callback = prev
 
-    def _select_subscription(
+    def _subscription_of(
         self, topics: list[str], filter: dict[str, Any] | None, channel: str | None
-    ) -> None:
+    ) -> tuple[list[str], dict[str, list[str]] | None, str | None]:
+        """校验并返回订阅选择（不修改当前已确认意图）。"""
         for topic in topics:
             validate_pattern(topic)
         market = any(t == "*" or "." in t.partition(":")[0] for t in topics)
         selected = self._require_channel(channel) if market else None
-        self.filter = validate_filter(filter) if filter is not None else None
-        self.topics = list(topics)
-        self._subscription_channel = selected
-
-    async def _do_subscribe(self, *, on_connect: bool) -> dict[str, Any]:
-        self._set_consistent(False)
-        params = build_subscribe_params(
-            self.topics,
-            session=self.session,
-            filter=self.filter,
-            last_seq=self.last_seq,
-            channel=self._subscription_channel,
+        return (
+            list(topics),
+            validate_filter(filter) if filter is not None else None,
+            selected,
         )
-        rsp = await self._ws_request("subscribe", params)
+
+    def _subscribe_params(
+        self, topics: list[str], filter: dict[str, list[str]] | None, channel: str | None
+    ) -> dict[str, Any]:
+        return build_subscribe_params(
+            topics, session=self.session, filter=filter,
+            last_seq=self.last_seq, channel=channel,
+        )
+
+    @staticmethod
+    def _check_subscribe_expansion(rsp: dict[str, Any]) -> None:
         expansion = rsp.get("md_expansion")
         if isinstance(expansion, dict) and expansion.get("reason") == "error":
             raise CommandError(
@@ -548,18 +755,43 @@ class PQClient:
                 f"行情订阅失败，请核对完整 channel（md:type:label）：{expansion.get('note', '')}",
                 cmd="subscribe",
             )
-        await self._handle_gap(rsp.get("gap") or {}, on_connect=on_connect)
-        return rsp
 
-    async def _handle_gap(self, gap: dict[str, Any], *, on_connect: bool) -> None:
-        """subscribe 应答的 gap 判定处置（replay / full_resync / 无缺口）。"""
+    async def _do_subscribe(self, *, on_connect: bool) -> dict[str, Any]:
+        self._set_consistent(False)
+        params = self._subscribe_params(self.topics, self.filter, self._subscription_channel)
+
+        def _ack(rsp: Rsp) -> Awaitable[None] | None:
+            data = rsp.data or {}
+            self._check_subscribe_expansion(data)
+            self._confirm_source(data, self._subscription_channel)
+            self._set_consistent(False)
+            reason = self._apply_gap_prefix(data.get("gap") or {}, on_connect=on_connect)
+            return self._resync_session(reason=reason) if reason is not None else None
+
+        return await self._ws_request("subscribe", params, on_ack=_ack)
+
+    def _confirm_source(self, data: dict[str, Any], requested: str | None) -> None:
+        """订阅成功 ack 确认源：仅限有行情意图的订阅；优先应答实际 channel，缺省退回请求 channel。"""
+        if not any(t == "*" or "." in t.partition(":")[0] for t in self.topics):
+            self._confirmed_channel_key = None
+            return
+        actual = data.get("channel")
+        src = actual if isinstance(actual, str) and actual.strip() else requested
+        self._confirmed_channel_key = channel_source_key(src) if src else None
+
+    def _apply_gap_prefix(self, gap: dict[str, Any], *, on_connect: bool) -> str | None:
+        """subscribe ack 同步前缀（replay 计数/一致态基线）；返回需异步执行的会话校准 reason。"""
         advice = gap.get("advice")
+        if self._market_watch:
+            self._replay_remaining = 0
+            if gap and advice not in ("none", "replay"):
+                baseline = gap.get("server_final_seq")
+                self.last_seq = baseline if type(baseline) is int and baseline >= 0 else 0
         if not gap or advice == "none":
             if on_connect and self._needs_resync:
-                await self._resync_session(reason="startup")
-            else:
-                self._set_consistent(True)
-            return
+                return "startup"
+            self._set_consistent(True)
+            return None
         if advice == "replay":
             replayed = int(gap.get("replayed") or 0)
             self._replay_remaining = replayed
@@ -567,16 +799,13 @@ class PQClient:
             log.info("缺口补发中：%d 帧（不一致态——禁止下单直至补完）", replayed)
             if replayed == 0:
                 if self._needs_resync:
-                    await self._resync_session(reason="startup")
-                else:
-                    self._set_consistent(True)
-        elif advice == "full_resync":
-            self._set_consistent(False)
-            await self._resync_session(reason="full_resync")
-        else:
+                    return "startup"
+                self._set_consistent(True)
+            return None
+        self._set_consistent(False)
+        if advice != "full_resync":
             log.warning("未知 gap.advice=%r——按 full_resync 保守校准", advice)
-            self._set_consistent(False)
-            await self._resync_session(reason="full_resync")
+        return "full_resync"
 
     async def resync(self, account: str, *, reason: str = "manual") -> ResyncResult:
         """显式账户 REST 快照校准（accounts/positions/orders 三路均带 ``account`` 过滤）。
@@ -587,13 +816,27 @@ class PQClient:
         acct = _require_account(account)
         return await self._resync_impl(acct, reason)
 
-    async def _resync_session(self, reason: str) -> ResyncResult:
+    async def _resync_session(self, reason: str) -> ResyncResult | None:
         """内部会话级断线/缺口校准（可见账户域全量快照；不对外的跨账户缺省面）。"""
+        # 行情缺口不能用账户快照填补。会话继续接收新帧，使用方按来源回补。
+        if self._market_watch:
+            self._market_watch._gap_count += 1
+            log.warning("行情缺口无法完整补发，需自行回补 %s (%s)", self._market_watch.channel, reason)
+            return None
         return await self._resync_impl(None, reason)
 
     async def _resync_impl(self, account: str | None, reason: str) -> ResyncResult:
         self._set_consistent(False)
         generation = self._sync_generation
+        owner = _ACK_OWNER.get()
+
+        def _alive() -> bool:
+            return (
+                generation == self._sync_generation
+                and not self._closed and not self._closing
+                and (owner is None or owner())
+            )
+
         snapshot: dict[str, Any] = {"reason": reason, "ts_client": 0}
         if account is not None:
             snapshot["account"] = account
@@ -616,11 +859,13 @@ class PQClient:
         snapshot["failed"] = failed
         snapshot["errors"] = errors
         for fn in list(self._resync_handlers):
+            if not _alive():
+                return snapshot  # type: ignore[return-value]
             try:
                 await self._invoke(fn, snapshot)  # type: ignore[arg-type]
             except Exception:  # noqa: BLE001
                 log.exception("resync 回调异常（%s）", _cb_name(fn))
-        if generation != self._sync_generation or self._closed:
+        if not _alive():
             return snapshot  # type: ignore[return-value]  # 丢弃断连或较新校准之前的响应
         if failed:
             self._set_consistent(False)
@@ -657,29 +902,63 @@ class PQClient:
             # 断线即进入不一致态（事件流已断，柜台状态未知）
             self._set_consistent(False)
 
+    def _cancel_ack_tasks(self) -> None:
+        for task in list(self._ack_calibrations.values()):
+            if not task.done():
+                task.cancel()
+        self._ack_calibrations.clear()
+
     def _fail_pending(self, message: str) -> None:
+        self._cancel_ack_tasks()
         for req_id, fut in list(self._pending.items()):
             if not fut.done():
                 fut.set_exception(ConnectionError(message))
         self._pending.clear()
+        self._pending_acks.clear()
+        self._consumed_acks.clear()
+        self._confirmed_channel_key = None
+
+    def _fail_pending_exc(self, exc: BaseException) -> None:
+        """以同一身份/权限闸错误失败全部在途 WS 请求（避免等待超时后误判普通断线）。"""
+        self._cancel_ack_tasks()
+        for req_id, fut in list(self._pending.items()):
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending.clear()
+        self._pending_acks.clear()
+        self._consumed_acks.clear()
+        self._confirmed_channel_key = None
 
     # ------------------------------------------------------------- 传输层
 
-    async def _ws_request(self, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _ws_request(
+        self,
+        cmd: str,
+        params: dict[str, Any],
+        *,
+        on_ack: Callable[[Rsp], Awaitable[None] | None] | None = None,
+    ) -> dict[str, Any]:
         """内部 WS 命令往返（仅 hello/subscribe/unsubscribe/ping）。"""
         req = Req(cmd=cmd, params=params)
         fut: asyncio.Future[Rsp] = asyncio.get_running_loop().create_future()
         self._pending[req.req_id] = fut
+        if on_ack is not None:
+            self._pending_acks[req.req_id] = on_ack
         ws = self._ws
         if ws is None:
             self._pending.pop(req.req_id, None)
+            self._pending_acks.pop(req.req_id, None)
             raise ConnectionError("WS 未连接")
         try:
             await ws.send(req.to_json())
             rsp = await asyncio.wait_for(fut, self.cfg.request_timeout)
-        except asyncio.TimeoutError:
+        finally:
             self._pending.pop(req.req_id, None)
-            raise
+            self._pending_acks.pop(req.req_id, None)
+            self._consumed_acks.discard(req.req_id)
+            task = self._ack_calibrations.pop(req.req_id, None)
+            if task is not None and not task.done():
+                task.cancel()
         if rsp.ok:
             return rsp.data or {}
         p = rsp_error_payload({"error": rsp.error})
@@ -768,6 +1047,48 @@ class PQClient:
 
     # ------------------------------------------------------------- 命令面
 
+    async def watch_market(
+        self, topics: list[str], on_event: EventCallback, *, channel: str
+    ) -> MarketWatch:
+        """为一组行情主题创建独立、可重连的会话，保留原 subscribe 的整体替换语义。"""
+        if self._closed:
+            raise RuntimeError("客户端已关闭")
+        selected = self._require_channel(channel)
+        parts = selected.split(":")
+        if len(parts) != 3 or parts[0] != "md" or not all(parts) or any(c.isspace() for c in selected):
+            raise ValueError("channel 须为 md:type:label")
+        if not topics or not callable(on_event):
+            raise ValueError("须提供行情主题与事件回调")
+        for topic in topics:
+            validate_pattern(topic)
+            if "." not in topic.partition(":")[0]:
+                raise ValueError("watch_market 只支持行情主题")
+        watch = MarketWatch(self, selected)
+        self._watches.add(watch)
+        watch._client.add_event_handler(on_event)
+        try:
+            await watch._client.connect(topics, channel=selected, resync_on_start=False)
+            if watch.closed:
+                raise ConnectionError("行情会话已关闭")
+            return watch
+        except BaseException:
+            await watch.close()
+            raise
+
+    async def get_trader_status(self) -> dict[str, Any]:
+        """查询交易网关连接状态。"""
+        status = await self._rest_cmd("get_trader_status")
+        if not isinstance(status.get("gateways"), list):
+            raise ProtocolError("交易状态缺少 gateways 数组", "get_trader_status")
+        return status
+
+    async def get_risk_status(self) -> dict[str, Any]:
+        """查询风控状态与停手锁存。"""
+        status = await self._rest_cmd("get_risk_status")
+        if not isinstance(status.get("kill_latched"), bool):
+            raise ProtocolError("风控状态缺少 kill_latched 布尔值", "get_risk_status")
+        return status
+
     async def subscribe(
         self,
         topics: list[str],
@@ -775,15 +1096,36 @@ class PQClient:
         *,
         channel: str | None = None,
     ) -> dict[str, Any]:
-        """订阅 topics（整体替换；内部走 WS，用户无感）。
+        """订阅 topics（整体替换；须先 ``await connect(...)``，否则抛 ``ConnectionError``）。
 
+        正确用法：``await client.connect()``（或 ``connect(["order:*"])``）后再 ``await client.subscribe(...)``；
+        未连接调用抛 ``ConnectionError``（消息含 ``WS 未连接``），且不修改 ``client.topics``。
         ``filter`` 为 pre-seq 会话级过滤（account/asset/kind；字段内 OR、字段间
         AND）；省略 = 不约束。filter 变更即重订阅，会话补发窗清空触发 full_resync。
         topics 含行情 topic 时 ``channel`` 必填（三段 gateway id，如
         ``md:ctp:default``），缺失/空白本地拒（ChannelRequiredError）。
+        只提交服务端已确认的意图：被拒（如 ``subscription_limit`` / malformed）时保留
+        原已确认 topics/filter/channel 与一致态，重连只重发原集合。
         """
-        self._select_subscription(topics, filter, channel)
-        return await self._do_subscribe(on_connect=False)
+        if self._ws is None:
+            raise ConnectionError("WS 未连接：请先 await connect(...) 建会话后再 subscribe")
+        new_topics, new_filter, new_channel = self._subscription_of(topics, filter, channel)
+
+        def _ack(rsp: Rsp) -> Awaitable[None] | None:
+            # 仅 ok 应答进 hook：拒绝时不触碰已确认意图与一致态。
+            data = rsp.data or {}
+            self._check_subscribe_expansion(data)
+            self.topics, self.filter, self._subscription_channel = new_topics, new_filter, new_channel
+            self._confirm_source(data, new_channel)
+            self._set_consistent(False)
+            reason = self._apply_gap_prefix(data.get("gap") or {}, on_connect=False)
+            return self._resync_session(reason=reason) if reason is not None else None
+
+        return await self._ws_request(
+            "subscribe",
+            self._subscribe_params(new_topics, new_filter, new_channel),
+            on_ack=_ack,
+        )
 
     async def unsubscribe(self, topics: list[str] | None = None) -> dict[str, Any]:
         """退订 topics（缺省 = 当前全部订阅；内部走 WS）。"""
@@ -798,6 +1140,7 @@ class PQClient:
             self.topics = [t for t in self.topics if t not in drop]
         if not any(t == "*" or "." in t.partition(":")[0] for t in self.topics):
             self._subscription_channel = None
+            self._confirmed_channel_key = None
         self._invalidate_ticket()
         return data
 
@@ -879,11 +1222,17 @@ class PQClient:
         begin_date: int | None = None,
         end_date: int | None = None,
     ) -> dict[str, Any]:
-        """历史 K 线（显式实例 ``channel`` 必填，三段 gateway id）。
+        """历史 K 线（显式实例 ``channel`` 必填三段 id；``begin_date``/``end_date`` 为 epoch 毫秒整数）。
 
-        忠实直发 get_bars，不预检 caps、不自动选源或回退；服务端无能力/无通道按既有错误透传
-        （unsupported→UnsupportedFeature，其余 CommandError）；零历史行服务端回 empty
-        （CommandError）；返回 ``{symbol,period,actual_begin_ts,actual_end_ts,ts_convention,bars,meta}``。
+        时间窗示例（UTC）：``begin_date=1796083200000, end_date=1798502400000`` 对应
+        2026-12-01 00:00:00 UTC 至 2026-12-29 00:00:00 UTC；只收非负整数（传 ISO 字符串抛 ``ValueError``）。
+        异常须同时处理两类：零历史行服务端回 ``empty`` → 抛 ``CommandError(code="empty")``（不返回空 ``bars`` 列表）；
+        通道不支持 → ``UnsupportedFeature``（是 ``CommandError`` 子类，``code="unsupported"``）。
+        只 ``except UnsupportedFeature`` 会漏掉 ``empty``；建议 ``except CommandError as e`` 后按 ``e.code`` 分支。
+        忠实直发 get_bars，不预检 caps、不自动选源或回退；返回
+        ``{symbol,period,actual_begin_ts,actual_end_ts,ts_convention,bars,meta}``。
+        历史口只取 final（桌面默认 ``include_forming=false``，不附 forming）；forming 由订阅事件
+        ``fut.bar``（``extra.forming:true``）或策略端自行聚合获得。
         """
         params: dict[str, Any] = {
             "symbol": symbol, "period": period, "channel": self._require_channel(channel),
@@ -950,6 +1299,8 @@ class PQClient:
     ) -> SecurityListPage:
         """证券码表分页查询（wire 命令名仍为 ``get_security_list``；读本地落盘缓存）。
 
+        通道无码表能力抛 ``UnsupportedFeature``（``code="unsupported"``，``CommandError`` 子类）；
+        其他命令失败为 ``CommandError``（零数据/无记录 ``code="empty"`` 同属 ``CommandError`` 而非 ``UnsupportedFeature``）。
         返回 ``SecurityListPage``（``securities`` 行为 ``SecurityRow``，非 canonical ``Instrument``）；
         缺 ``securities`` 列表键或行缺必填键抛 :class:`ProtocolError`。
         """
@@ -1017,6 +1368,23 @@ class PQClient:
             raise ChannelRequiredError(_CHANNEL_REQUIRED_MSG)
         params = {} if channel is None else {"channel": channel.strip()}
         return await self._rest_cmd("get_channel_caps", params)
+
+    async def get_md_permission_policy(self) -> MdPermissionPolicyView:
+        """行情权限策略与当日用量（严格空 params；成功应答 13 键）。
+
+        ``policy`` 为 5 键策略对象（``policy_version``/``qps_per_sec``/``daily_limit``/
+        ``subscription_symbol_limit``/``effective_at_ms``）且不得为 ``null``（旧
+        ``qps_burst`` 等扩展键容忍并原样保留）；``pending`` 同形或 ``null``；``source``
+        仅 ``server``/``cache``/``default``；其余为标量。该查询本身不设 ``md:api`` 门
+        （只读查询，校验有效凭证与登录门）；行情命令（如 ``get_bars`` / ``md_subscribe``）
+        在 ``md:api`` 未授权/撤销时回 ``forbidden`` → ``GateDenied(reason="scope_denied")``，
+        details ``{reason, scope:"md:api", channel, op}``。无可用策略服务端回 ``unreachable``
+        （details ``{scope:"market_data",reason:"policy_unavailable",op}``，经
+        ``CommandError`` 保留 details 透传）；缺/坏凭证 ``GateDenied(unauthorized)``；
+        响应缺键/错型抛 :class:`ProtocolError`（不静默补 0）。
+        """
+        data = await self._rest_cmd("get_md_permission_policy", {})
+        return validate_md_permission_policy(data)  # type: ignore[return-value]
 
     async def discover(self) -> DiscoverResult:
         """唯一公开发现/能力入口：``GET /api/v1/discover``（channels/accounts/permissions）。
@@ -1490,6 +1858,8 @@ def _cmd_error(
         return SyncInconsistentError(code, message, cmd=cmd, details=d, suggestion=s)
     if code == "unsupported":
         return UnsupportedFeature(code, message, cmd=cmd, details=d, suggestion=s)
+    if code == "subscription_limit":
+        return SubscriptionLimitError(code, message, cmd=cmd, details=d, suggestion=s)
     return CommandError(code, message, cmd=cmd, details=d, suggestion=s)
 
 
